@@ -276,7 +276,7 @@ def save_side_by_side_diff(
     strip.save(out_path, optimize=True)
 
 
-# NEW CODE: Independent reference parity gate; failure is fatal (sys.exit(2)).
+# NEW CODE: Independent-rasterizer parity gate (shares gen_scene_v1.generate_primitives()); checks fg_px>=50k & IoU>=0.90 (not MAE); fatal exit(2) at L299/L351.
 def verify_parity(
     ref_frames: dict[int, Image.Image],
     all_images: dict[str, dict[int, Image.Image]],

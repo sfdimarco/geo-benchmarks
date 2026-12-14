@@ -2,9 +2,9 @@
 """
 NEW CODE: Independent pure-Python/Pillow reference rasterizer for browser_webgl2_v1 parity checks.
 
-Renders exact scene_v1 primitives from gen_scene_v1.generate_primitives() directly at frames
-f in PARITY_FRAMES using 2x supersampled Pillow ImageDraw (zero shared code with geo_wasm_webgl2,
-thorvg_webgl2, lottie_web_canvas, or dom_svg).
+Scope note (honest label): this module shares gen_scene_v1.generate_primitives() with the
+benchmarked engines, so ONLY the rasterizer (2x supersampled Pillow ImageDraw) is independent of
+geo_wasm_webgl2, thorvg_webgl2, lottie_web_canvas, and dom_svg.
 """
 
 from __future__ import annotations
