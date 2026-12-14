@@ -1,0 +1,44 @@
+OK    constants: original lines 100-106 == verified.rs lines 8-14 (sha256/16 0f7a0250d3b274b5, 'pub' stripped)
+OK    MORTON_LUT + morton2d_leaf: original lines 132-152 == verified.rs lines 16-36 (sha256/16 f04486853ef16e4c, 'pub' stripped)
+OK    mark_leaf_nonempty: original lines 231-243 == verified.rs lines 50-62 (sha256/16 b485e90570fd940d, 'pub' stripped)
+OK    mark_leaf_empty: original lines 245-257 == verified.rs lines 64-76 (sha256/16 e541b1f24f9952f4, 'pub' stripped)
+PASS
+
+--- plain diff of the copied blocks (original on the left, verified.rs on the right); only 'pub' additions expected ---
+## original 100,106 vs verified.rs 8,14
+1,7c1,7
+< const LEAF_DEPTH: usize = 5;
+< const TILE_SHIFT: u32 = 12 - (LEAF_DEPTH as u32); // 7 (128x128 cells per leaf tile)
+< const TILE_SIZE: u32 = 1 << TILE_SHIFT; // 128
+< const LEAF_GRID: usize = 1 << LEAF_DEPTH; // 32
+< const NUM_LEAVES: usize = 1 << (2 * LEAF_DEPTH); // 1,024
+< const LEVEL_OFFSET: [usize; LEAF_DEPTH + 1] = [0, 1, 5, 21, 85, 341];
+< const TOTAL_MASK_NODES: usize = LEVEL_OFFSET[LEAF_DEPTH]; // 341
+---
+> pub const LEAF_DEPTH: usize = 5;
+> pub const TILE_SHIFT: u32 = 12 - (LEAF_DEPTH as u32); // 7 (128x128 cells per leaf tile)
+> pub const TILE_SIZE: u32 = 1 << TILE_SHIFT; // 128
+> pub const LEAF_GRID: usize = 1 << LEAF_DEPTH; // 32
+> pub const NUM_LEAVES: usize = 1 << (2 * LEAF_DEPTH); // 1,024
+> pub const LEVEL_OFFSET: [usize; LEAF_DEPTH + 1] = [0, 1, 5, 21, 85, 341];
+> pub const TOTAL_MASK_NODES: usize = LEVEL_OFFSET[LEAF_DEPTH]; // 341
+## original 132,152 vs verified.rs 16,36
+2c2
+< const MORTON_LUT: [u16; LEAF_GRID] = {
+---
+> pub const MORTON_LUT: [u16; LEAF_GRID] = {
+17c17
+< fn morton2d_leaf(tx: u32, ty: u32) -> usize {
+---
+> pub fn morton2d_leaf(tx: u32, ty: u32) -> usize {
+## original 231,243 vs verified.rs 50,62
+2c2
+<     fn mark_leaf_nonempty(&mut self, leaf_morton: usize) {
+---
+>     pub fn mark_leaf_nonempty(&mut self, leaf_morton: usize) {
+## original 245,257 vs verified.rs 64,76
+2c2
+<     fn mark_leaf_empty(&mut self, leaf_morton: usize) {
+---
+>     pub fn mark_leaf_empty(&mut self, leaf_morton: usize) {
+(Original: git rev-parse HEAD = ed834b99502f49009a48f4b959a7483b84075bf0 )

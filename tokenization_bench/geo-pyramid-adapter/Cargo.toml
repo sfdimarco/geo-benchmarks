@@ -1,0 +1,10 @@
+[package]
+name = "geo_pyramid_adapter"
+version = "0.1.0"
+edition = "2021"
+description = "NEW CODE: callable 4-bit occupancy pyramid built on code copied from geo-benchmarks @ ed834b9"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]

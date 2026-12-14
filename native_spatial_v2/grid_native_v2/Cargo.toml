@@ -1,0 +1,14 @@
+# NEW CODE: Plain 32x32 uniform-grid baseline for native_spatial_v2.
+[package]
+name = "grid_native_v2"
+version = "0.2.0"
+edition = "2021"
+
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = false

@@ -4,8 +4,7 @@ version = "0.2.0"
 edition = "2021"
 
 [dependencies]
-# Zero external crate dependencies: direct Win32 kernel32 FFI for K32GetProcessMemoryInfo
-# (PeakWorkingSetSize) and SetProcessAffinityMask / SetThreadAffinityMask.
+# Zero external crate dependencies on Windows and Linux.
 
 [profile.release]
 opt-level = 3

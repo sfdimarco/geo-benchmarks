@@ -1,0 +1,12 @@
+# NEW CODE: Pinned Python requirements for tokenization_bench (Linux GPU host).
+# Exact resolved versions are written to tokenization_bench/requirements.lock by run.sh.
+torch==2.6.0
+transformers==4.49.0
+accelerate==1.4.0
+qwen-vl-utils==0.0.10
+datasets==3.3.2
+huggingface-hub==0.29.1
+pillow==11.1.0
+numpy==2.2.3
+psutil==7.0.0
+pyarrow==19.0.1

@@ -1,5 +1,5 @@
-engine,raw_asset_bytes,gzip_asset_bytes,runtime_wasm_bytes,cold_load_ms,mean_ms_frame,p50_ms_frame,p99_ms_frame,p999_ms_frame,max_ms_frame,sustained_fps,js_heap_mb,peak_rss_mb,parity_iou_min
-geo_wasm_webgl2,148835,143643,4915,39.035,0.268,0.200,1.831,2.490,2.690,3738.1,3.312,184.293,1.0000
-thorvg_webgl2,452931,453089,903904,528.735,28.359,28.103,32.812,33.575,33.650,35.3,49.127,239.414,0.9953
-lottie_web_canvas,5470880,452602,0,734.120,169.586,168.357,194.320,200.266,200.270,5.9,186.952,638.926,0.9978
-dom_svg,1296080,296120,0,77.895,46.962,45.885,77.596,90.457,94.630,21.3,1.502,289.355,0.9980
+engine,trials,raw_asset_bytes,gzip_asset_bytes,runtime_wasm_bytes,cold_load_ms_min,cold_load_ms_median,cold_load_ms_max,mean_ms_min,mean_ms_median,mean_ms_max,p50_ms_median,p99_ms_median,sustained_fps_median,wasm_mem_mb_median,js_heap_mb_median,peak_rss_mb_median,parity_iou_min,parity_rgb_mae_max
+geo_wasm_webgl2,5,148835,143643,4915,37.320,38.405,58.770,0.238,0.256,0.261,0.175,1.622,3899.6,1.875,3.312,181.695,0.9859,6.08
+thorvg_webgl2,5,452931,453089,903904,434.750,504.075,539.055,28.629,28.970,29.138,28.568,34.981,34.5,35.062,49.145,237.785,0.9829,5.92
+lottie_web_canvas,5,5470880,452602,0,716.595,739.870,785.060,165.195,166.223,168.260,165.558,186.517,6.0,0.000,191.009,640.430,0.9850,3.33
+dom_svg,5,1296080,296120,0,72.620,72.780,79.405,42.916,43.421,44.175,41.975,74.867,23.0,0.000,1.879,301.840,0.9858,2.89

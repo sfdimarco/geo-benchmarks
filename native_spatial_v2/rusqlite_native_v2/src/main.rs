@@ -1,14 +1,14 @@
 use std::env;
-use std::ffi::c_void;
+#[cfg(windows)] use std::ffi::c_void;
 use std::fs;
 use std::hint::black_box;
-use std::mem::{size_of, zeroed};
+#[cfg(windows)] use std::mem::size_of;
 use std::path::Path;
 use std::time::Instant;
 
 use rusqlite::Connection;
 
-#[repr(C)]
+#[cfg(windows)] #[repr(C)]
 struct ProcessMemoryCounters {
     cb: u32,
     page_fault_count: u32,
@@ -22,7 +22,7 @@ struct ProcessMemoryCounters {
     peak_pagefile_usage: usize,
 }
 
-#[link(name = "kernel32")]
+#[cfg(windows)] #[link(name = "kernel32")]
 extern "system" {
     fn GetCurrentProcess() -> *mut c_void;
     fn GetCurrentThread() -> *mut c_void;
@@ -173,6 +173,7 @@ fn run_step(conn: &Connection, coords: &mut [u32; N_ENTITIES], t: u32) -> (u64, 
     (step_hash, match_count)
 }
 
+#[cfg(windows)]
 fn pin_core_zero() -> Result<(), String> {
     unsafe {
         if SetProcessAffinityMask(GetCurrentProcess(), 1) == 0 {
@@ -185,9 +186,33 @@ fn pin_core_zero() -> Result<(), String> {
     Ok(())
 }
 
+// NEW CODE: Zero-dependency Linux CPU affinity (sched_setaffinity) + peak RSS (/proc/self/status VmHWM).
+#[cfg(target_os = "linux")]
+extern "C" {
+    fn sched_setaffinity(pid: i32, cpusetsize: usize, mask: *const u8) -> i32;
+}
+
+#[cfg(target_os = "linux")]
+fn pin_core_zero() -> Result<(), String> {
+    let mut mask = [0u8; 128];
+    mask[0] = 1;
+    unsafe {
+        if sched_setaffinity(0, mask.len(), mask.as_ptr()) != 0 {
+            return Err("sched_setaffinity(core 0) failed".into());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn pin_core_zero() -> Result<(), String> {
+    Ok(())
+}
+
+#[cfg(windows)]
 fn get_peak_rss_bytes() -> Result<usize, String> {
     unsafe {
-        let mut pmc: ProcessMemoryCounters = zeroed();
+        let mut pmc: ProcessMemoryCounters = std::mem::zeroed();
         pmc.cb = size_of::<ProcessMemoryCounters>() as u32;
         let ok = K32GetProcessMemoryInfo(GetCurrentProcess(), &mut pmc, pmc.cb);
         if ok == 0 {
@@ -195,6 +220,29 @@ fn get_peak_rss_bytes() -> Result<usize, String> {
         }
         Ok(pmc.peak_working_set_size)
     }
+}
+
+#[cfg(target_os = "linux")]
+fn get_peak_rss_bytes() -> Result<usize, String> {
+    let status = fs::read_to_string("/proc/self/status")
+        .map_err(|e| format!("failed to read /proc/self/status: {e}"))?;
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("VmHWM:") {
+            let kb: usize = rest
+                .split_whitespace()
+                .next()
+                .ok_or_else(|| "missing VmHWM value".to_string())?
+                .parse()
+                .map_err(|e| format!("invalid VmHWM integer: {e}"))?;
+            return Ok(kb * 1024);
+        }
+    }
+    Err("VmHWM not found in /proc/self/status".into())
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn get_peak_rss_bytes() -> Result<usize, String> {
+    Ok(0)
 }
 
 fn main() {
