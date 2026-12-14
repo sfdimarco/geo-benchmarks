@@ -1,0 +1,30 @@
+# Build artifacts & dependencies
+target/
+node_modules/
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.exe
+*.pdb
+*.dll
+*.so
+*.dylib
+Cargo.lock
+package-lock.json
+
+# Multi-megabyte regenerable benchmark datasets & raw telemetry dumps
+*.geojson
+world_v1.bin
+scene_v1.json
+scene_v1.lottie
+scene_v1.svg
+scene_manifest_v1.json
+*_raw_telemetry_*.json
+artifacts/
+
+# OS / editor noise
+.DS_Store
+Thumbs.db
+.vs/
+.vscode/

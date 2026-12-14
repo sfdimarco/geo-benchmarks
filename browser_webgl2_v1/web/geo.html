@@ -1,0 +1,266 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<title>geo_wasm_webgl2</title>
+<style>
+  html, body { margin: 0; padding: 0; overflow: hidden; background: transparent; width: 1920px; height: 1080px; }
+  canvas { display: block; width: 1920px; height: 1080px; }
+</style>
+</head>
+<body>
+<canvas id="c" width="1920" height="1080"></canvas>
+<script>
+const VS_SRC = `#version 300 es
+precision highp float;
+
+layout(location = 0) in vec4 a_xform; // cx, cy, cos_r, sin_r
+layout(location = 1) in vec4 a_style; // kind*64 + sw, bound, fill_rgb24, stroke_rgb24
+layout(location = 2) in vec4 a_geom0; // rect:(hw,hh), circle:(r), poly:(v0x,v0y,v1x,v1y)
+layout(location = 3) in vec4 a_geom1; // poly:(v2x,v2y,v3x,v3y)
+
+out vec2 v_local;
+flat out vec4 v_style;
+flat out vec4 v_geom0;
+flat out vec4 v_geom1;
+
+void main() {
+  // 4-vertex triangle strip covering [-bound, +bound]^2 in local primitive coordinates
+  vec2 corner = vec2(
+    (gl_VertexID & 1) == 0 ? -1.0 : 1.0,
+    (gl_VertexID & 2) == 0 ? -1.0 : 1.0
+  );
+  vec2 lp = corner * a_style.y;
+  v_local = lp;
+  v_style = a_style;
+  v_geom0 = a_geom0;
+  v_geom1 = a_geom1;
+
+  float cx = a_xform.x;
+  float cy = a_xform.y;
+  float cr = a_xform.z;
+  float sr = a_xform.w;
+
+  // Clockwise rotation in Y-down screen space (matching Lottie & SVG)
+  float sx = cx + lp.x * cr - lp.y * sr;
+  float sy = cy + lp.x * sr + lp.y * cr;
+
+  // Convert Y-down pixel coordinates [0..1920]x[0..1080] to NDC [-1..1]
+  float nx = sx * (2.0 / 1920.0) - 1.0;
+  float ny = 1.0 - sy * (2.0 / 1080.0);
+  gl_Position = vec4(nx, ny, 0.0, 1.0);
+}
+`;
+
+const FS_SRC = `#version 300 es
+precision highp float;
+
+in vec2 v_local;
+flat in vec4 v_style;
+flat in vec4 v_geom0;
+flat in vec4 v_geom1;
+
+out vec4 fragColor;
+
+vec3 unpackRgb(float packed) {
+  uint u = uint(packed + 0.5);
+  return vec3(
+    float(u & 255u),
+    float((u >> 8u) & 255u),
+    float((u >> 16u) & 255u)
+  ) * (1.0 / 255.0);
+}
+
+void main() {
+  float kind = floor(v_style.x * (1.0 / 64.0));
+  float sw = v_style.x - kind * 64.0;
+  vec2 p = v_local;
+
+  float d;
+  if (kind < 0.5) {
+    // Rectangle with exact Euclidean SDF (round outer stroke corners matching stroke-linejoin=round)
+    vec2 q = abs(p) - v_geom0.xy;
+    d = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0);
+  } else if (kind < 1.5) {
+    // Circle exact analytic SDF
+    d = length(p) - v_geom0.x;
+  } else {
+    // Exact 4-point closed polygon Euclidean SDF (orientation-invariant parity test)
+    vec2 v[4];
+    v[0] = v_geom0.xy;
+    v[1] = v_geom0.zw;
+    v[2] = v_geom1.xy;
+    v[3] = v_geom1.zw;
+    float d2 = dot(p - v[0], p - v[0]);
+    float s = 1.0;
+    for (int i = 0; i < 4; i++) {
+      int j = (i + 3) & 3;
+      vec2 e = v[j] - v[i];
+      vec2 w = p - v[i];
+      vec2 b = w - e * clamp(dot(w, e) / max(dot(e, e), 1e-8), 0.0, 1.0);
+      d2 = min(d2, dot(b, b));
+      bvec3 cond = bvec3(p.y >= v[i].y, p.y < v[j].y, e.x * w.y > e.y * w.x);
+      if (all(cond) || all(not(cond))) s = -s;
+    }
+    d = s * sqrt(d2);
+  }
+
+  float halfSw = 0.5 * sw;
+  float fillCov = clamp(0.5 - d, 0.0, 1.0);
+  float strokeCov = clamp(0.5 - (abs(d) - halfSw), 0.0, 1.0);
+  float outA = strokeCov + fillCov * (1.0 - strokeCov);
+  if (outA <= 0.002) discard;
+
+  vec3 fillCol = unpackRgb(v_style.z);
+  vec3 strokeCol = unpackRgb(v_style.w);
+  vec3 outRgb = (strokeCol * strokeCov + fillCol * fillCov * (1.0 - strokeCov)) / outA;
+  fragColor = vec4(outRgb, outA);
+}
+`;
+
+function compileShader(gl, type, src) {
+  const s = gl.createShader(type);
+  gl.shaderSource(s, src);
+  gl.compileShader(s);
+  if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) {
+    throw new Error('Shader compile error: ' + gl.getShaderInfoLog(s));
+  }
+  return s;
+}
+
+function readPixelsPngBase64(gl, w, h) {
+  const px = new Uint8Array(w * h * 4);
+  gl.readPixels(0, 0, w, h, gl.RGBA, gl.UNSIGNED_BYTE, px);
+  // Flip Y (WebGL bottom-left -> top-left) onto an offscreen 2D canvas to encode PNG.
+  const tmp = document.createElement('canvas');
+  tmp.width = w;
+  tmp.height = h;
+  const ctx = tmp.getContext('2d');
+  const img = ctx.createImageData(w, h);
+  const rowBytes = w * 4;
+  for (let y = 0; y < h; y++) {
+    const srcOff = (h - 1 - y) * rowBytes;
+    img.data.set(px.subarray(srcOff, srcOff + rowBytes), y * rowBytes);
+  }
+  ctx.putImageData(img, 0, 0);
+  return tmp.toDataURL('image/png').split(',')[1];
+}
+
+window.runBenchmark = async function () {
+  const canvas = document.getElementById('c');
+  const gl = canvas.getContext('webgl2', {
+    alpha: true,
+    antialias: false,
+    depth: false,
+    stencil: false,
+    premultipliedAlpha: true,
+    powerPreference: 'high-performance',
+  });
+  if (!gl) throw new Error('WebGL2 unavailable');
+
+  const ext = gl.getExtension('WEBGL_debug_renderer_info');
+  const gpuRenderer = ext ? gl.getParameter(ext.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER);
+
+  // Measure cold load: from fetch() start through WASM/shader init to Frame 0 render + gl.finish().
+  const tLoad0 = performance.now();
+  const [wasmResp, geoResp] = await Promise.all([
+    fetch('/web/geokernel.wasm'),
+    fetch('/assets/scene_v1.geo'),
+  ]);
+  const [wasmBytes, geoBuf] = await Promise.all([
+    wasmResp.arrayBuffer(),
+    geoResp.arrayBuffer(),
+  ]);
+  const { instance } = await WebAssembly.instantiate(wasmBytes, {});
+  const ex = instance.exports;
+
+  const geoU8 = new Uint8Array(geoBuf);
+  new Uint8Array(ex.memory.buffer, ex.geo_input_ptr(), geoU8.length).set(geoU8);
+  const primCount = ex.geo_load(geoU8.length);
+  if (primCount !== 4096) throw new Error('geo_load failed: ' + primCount);
+
+  const stride = ex.geo_instance_stride(); // 16 floats = 64 bytes
+  const instanceView = new Float32Array(ex.memory.buffer, ex.geo_instance_ptr(), primCount * stride);
+
+  const prog = gl.createProgram();
+  gl.attachShader(prog, compileShader(gl, gl.VERTEX_SHADER, VS_SRC));
+  gl.attachShader(prog, compileShader(gl, gl.FRAGMENT_SHADER, FS_SRC));
+  gl.linkProgram(prog);
+  if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
+    throw new Error('Program link error: ' + gl.getProgramInfoLog(prog));
+  }
+
+  const vao = gl.createVertexArray();
+  gl.bindVertexArray(vao);
+  const vbo = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+  gl.bufferData(gl.ARRAY_BUFFER, primCount * stride * 4, gl.DYNAMIC_DRAW);
+
+  const strideBytes = stride * 4;
+  for (let loc = 0; loc < 4; loc++) {
+    gl.enableVertexAttribArray(loc);
+    gl.vertexAttribPointer(loc, 4, gl.FLOAT, false, strideBytes, loc * 16);
+    gl.vertexAttribDivisor(loc, 1);
+  }
+
+  gl.viewport(0, 0, 1920, 1080);
+  gl.clearColor(0, 0, 0, 0);
+  gl.enable(gl.BLEND);
+  gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+  gl.useProgram(prog);
+
+  // Render Frame 0 + gl.finish()
+  const vis0 = ex.geo_eval_frame(0);
+  gl.clear(gl.COLOR_BUFFER_BIT);
+  gl.bufferSubData(gl.ARRAY_BUFFER, 0, instanceView, 0, vis0 * stride);
+  gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, vis0);
+  gl.finish();
+  const cold_load_ms = performance.now() - tLoad0;
+
+  // Helper to render one frame synchronously (zero JS heap allocation).
+  function renderFrame(f) {
+    const vis = ex.geo_eval_frame(f);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+    gl.bufferSubData(gl.ARRAY_BUFFER, 0, instanceView, 0, vis * stride);
+    gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, vis);
+    gl.finish();
+  }
+
+  // 30 warmup frames
+  for (let i = 0; i < 30; i++) {
+    renderFrame(i);
+  }
+
+  // 300 measured frames (0..299)
+  const frame_ms = new Float64Array(300);
+  for (let f = 0; f < 300; f++) {
+    const t0 = performance.now();
+    renderFrame(f);
+    frame_ms[f] = performance.now() - t0;
+  }
+
+  // Capture memory right after the 300-frame measured loop (before PNG encoding).
+  const js_heap_bytes = performance.memory ? performance.memory.usedJSHeapSize : 0;
+  const wasm_mem_bytes = ex.memory.buffer.byteLength;
+
+  // Capture exact parity frames 0, 150, 299 after timing loop completes.
+  const parity_pngs = {};
+  for (const pf of [0, 150, 299]) {
+    renderFrame(pf);
+    parity_pngs[String(pf)] = readPixelsPngBase64(gl, 1920, 1080);
+  }
+
+  return {
+    engine: 'geo_wasm_webgl2',
+    runtime_wasm_bytes: wasmBytes.byteLength,
+    cold_load_ms,
+    frame_ms: Array.from(frame_ms),
+    js_heap_bytes,
+    wasm_mem_bytes,
+    gpu_renderer: gpuRenderer,
+    parity_pngs,
+  };
+};
+</script>
+</body>
+</html>

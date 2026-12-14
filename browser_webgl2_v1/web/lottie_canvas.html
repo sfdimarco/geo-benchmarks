@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<title>lottie_web_canvas</title>
+<style>
+  html, body { margin: 0; padding: 0; overflow: hidden; background: transparent; width: 1920px; height: 1080px; }
+  canvas { display: block; width: 1920px; height: 1080px; }
+</style>
+</head>
+<body>
+<canvas id="c" width="1920" height="1080"></canvas>
+<script src="/node_modules/lottie-web/build/player/lottie_canvas.min.js"></script>
+<script>
+window.runBenchmark = async function () {
+  const canvas = document.getElementById('c');
+  const ctx = canvas.getContext('2d', { alpha: true });
+
+  // Cold load: from fetch(scene_v1.json) start through JSON parse + lottie init to Frame 0 render + flush.
+  const tLoad0 = performance.now();
+  const animationData = await (await fetch('/assets/scene_v1.json')).json();
+  const anim = lottie.loadAnimation({
+    renderer: 'canvas',
+    loop: false,
+    autoplay: false,
+    animationData,
+    rendererSettings: {
+      context: ctx,
+      clearCanvas: true,
+      dpr: 1,
+      preserveAspectRatio: 'none',
+    },
+  });
+  anim.goToAndStop(0, true);
+  // Force synchronous Skia/GPU Canvas2D flush via 1x1 readback.
+  ctx.getImageData(0, 0, 1, 1);
+  const cold_load_ms = performance.now() - tLoad0;
+
+  function renderFrame(f) {
+    anim.goToAndStop(f, true);
+    ctx.getImageData(0, 0, 1, 1);
+  }
+
+  // 30 warmup frames
+  for (let i = 0; i < 30; i++) {
+    renderFrame(i);
+  }
+
+  // 300 measured frames (0..299)
+  const frame_ms = new Float64Array(300);
+  for (let f = 0; f < 300; f++) {
+    const t0 = performance.now();
+    renderFrame(f);
+    frame_ms[f] = performance.now() - t0;
+  }
+
+  const js_heap_bytes = performance.memory ? performance.memory.usedJSHeapSize : 0;
+
+  // Capture parity frames 0, 150, 299 after timing loop completes.
+  const parity_pngs = {};
+  for (const pf of [0, 150, 299]) {
+    anim.goToAndStop(pf, true);
+    parity_pngs[String(pf)] = canvas.toDataURL('image/png').split(',')[1];
+  }
+
+  return {
+    engine: 'lottie_web_canvas',
+    cold_load_ms,
+    frame_ms: Array.from(frame_ms),
+    js_heap_bytes,
+    wasm_mem_bytes: 0,
+    parity_pngs,
+  };
+};
+</script>
+</body>
+</html>

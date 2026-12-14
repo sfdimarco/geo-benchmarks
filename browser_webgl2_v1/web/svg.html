@@ -1,0 +1,98 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<title>dom_svg</title>
+<style>
+  html, body { margin: 0; padding: 0; overflow: hidden; background: transparent; width: 1920px; height: 1080px; }
+  #mount, svg { display: block; width: 1920px; height: 1080px; }
+</style>
+</head>
+<body>
+<div id="mount"></div>
+<script>
+const nextPaint = () => new Promise((resolve) => requestAnimationFrame(() => resolve()));
+
+window.runBenchmark = async function () {
+  const mount = document.getElementById('mount');
+
+  // Cold load: from fetch(scene_v1.svg) through DOM parse + mount to first painted frame.
+  const tLoad0 = performance.now();
+  const svgText = await (await fetch('/assets/scene_v1.svg')).text();
+  mount.innerHTML = svgText;
+  const svgEl = mount.querySelector('svg');
+  const nodes = Array.from(svgEl.children);
+  const n = nodes.length;
+  if (n !== 4096) throw new Error('Expected 4096 SVG primitives, got ' + n);
+
+  // Pre-parse compact keyframes once into flat Float32Array (steel-manning DOM SVG JS overhead).
+  const kf = new Float32Array(n * 12);
+  for (let i = 0; i < n; i++) {
+    const parts = nodes[i].getAttribute('data-k').split(',');
+    const o = i * 12;
+    for (let j = 0; j < 12; j++) kf[o + j] = parseFloat(parts[j]);
+  }
+
+  // Wait for Chromium to finish initial layout + paint + composite of Frame 0.
+  await nextPaint();
+  await nextPaint();
+  const cold_load_ms = performance.now() - tLoad0;
+
+  function applyFrame(f) {
+    const leg2 = f > 150;
+    const u = leg2 ? (f - 150) / 149 : f / 150;
+    for (let i = 0; i < n; i++) {
+      const o = i * 12;
+      let x, y, r, sw;
+      if (!leg2) {
+        x = kf[o] + (kf[o + 2] - kf[o]) * u;
+        y = kf[o + 1] + (kf[o + 3] - kf[o + 1]) * u;
+        r = kf[o + 6] + (kf[o + 7] - kf[o + 6]) * u;
+        sw = kf[o + 9] + (kf[o + 10] - kf[o + 9]) * u;
+      } else {
+        x = kf[o + 2] + (kf[o + 4] - kf[o + 2]) * u;
+        y = kf[o + 3] + (kf[o + 5] - kf[o + 3]) * u;
+        r = kf[o + 7] + (kf[o + 8] - kf[o + 7]) * u;
+        sw = kf[o + 10] + (kf[o + 11] - kf[o + 10]) * u;
+      }
+      const el = nodes[i];
+      el.setAttribute('transform', `translate(${x.toFixed(3)} ${y.toFixed(3)}) rotate(${r.toFixed(3)})`);
+      el.setAttribute('stroke-width', sw.toFixed(3));
+    }
+  }
+
+  // Expose synchronous frame-seek helper for Playwright parity screenshots at frames 0, 150, 299.
+  window.__seekSvgFrame = async function (f) {
+    applyFrame(f);
+    await nextPaint();
+    await nextPaint();
+  };
+
+  // 30 warmup frames (each yielded through Chromium BeginMainFrame -> Paint -> Composite)
+  for (let i = 0; i < 30; i++) {
+    applyFrame(i);
+    await nextPaint();
+  }
+
+  // 300 measured frames (0..299), unthrottled under --disable-frame-rate-limit --disable-gpu-vsync.
+  const frame_ms = new Float64Array(300);
+  for (let f = 0; f < 300; f++) {
+    const t0 = performance.now();
+    applyFrame(f);
+    await nextPaint();
+    frame_ms[f] = performance.now() - t0;
+  }
+
+  const js_heap_bytes = performance.memory ? performance.memory.usedJSHeapSize : 0;
+
+  return {
+    engine: 'dom_svg',
+    cold_load_ms,
+    frame_ms: Array.from(frame_ms),
+    js_heap_bytes,
+    wasm_mem_bytes: 0,
+  };
+};
+</script>
+</body>
+</html>

@@ -1,0 +1,5 @@
+engine,raw_asset_bytes,gzip_asset_bytes,runtime_wasm_bytes,cold_load_ms,mean_ms_frame,p50_ms_frame,p99_ms_frame,p999_ms_frame,max_ms_frame,sustained_fps,js_heap_mb,peak_rss_mb,parity_iou_min
+geo_wasm_webgl2,148835,143643,4915,39.035,0.268,0.200,1.831,2.490,2.690,3738.1,3.312,184.293,1.0000
+thorvg_webgl2,452931,453089,903904,528.735,28.359,28.103,32.812,33.575,33.650,35.3,49.127,239.414,0.9953
+lottie_web_canvas,5470880,452602,0,734.120,169.586,168.357,194.320,200.266,200.270,5.9,186.952,638.926,0.9978
+dom_svg,1296080,296120,0,77.895,46.962,45.885,77.596,90.457,94.630,21.3,1.502,289.355,0.9980

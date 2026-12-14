@@ -1,0 +1,221 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<title>thorvg_webgl2</title>
+<style>
+  html, body { margin: 0; padding: 0; overflow: hidden; background: transparent; width: 1920px; height: 1080px; }
+  canvas { display: block; width: 1920px; height: 1080px; }
+</style>
+</head>
+<body>
+<canvas id="c" width="1920" height="1080"></canvas>
+<script>
+// Instrument WebGL2 context acquisition & WASM memory once at startup (zero hot-loop cost)
+// so we can call gl.finish() at end of every frame and read parity PNGs + exact wasm_mem_bytes.
+window.__capturedGL = null;
+window.__capturedWasmMemories = [];
+
+const _origGetContext = HTMLCanvasElement.prototype.getContext;
+HTMLCanvasElement.prototype.getContext = function (type, attrs) {
+  const ctx = _origGetContext.call(this, type, attrs);
+  if (ctx && (type === 'webgl2' || type === 'webgl')) {
+    window.__capturedGL = ctx;
+  }
+  return ctx;
+};
+
+const _origInst = WebAssembly.instantiate;
+WebAssembly.instantiate = async function (mod, imports) {
+  if (imports) {
+    for (const ns of Object.values(imports)) {
+      if (ns && typeof ns === 'object') {
+        for (const v of Object.values(ns)) {
+          if (v instanceof WebAssembly.Memory) window.__capturedWasmMemories.push(v);
+        }
+      }
+    }
+  }
+  const res = await _origInst.call(WebAssembly, mod, imports);
+  const inst = res.instance || res;
+  if (inst && inst.exports) {
+    for (const v of Object.values(inst.exports)) {
+      if (v instanceof WebAssembly.Memory) window.__capturedWasmMemories.push(v);
+    }
+  }
+  return res;
+};
+
+if (WebAssembly.instantiateStreaming) {
+  const _origInstStream = WebAssembly.instantiateStreaming;
+  WebAssembly.instantiateStreaming = async function (source, imports) {
+    if (imports) {
+      for (const ns of Object.values(imports)) {
+        if (ns && typeof ns === 'object') {
+          for (const v of Object.values(ns)) {
+            if (v instanceof WebAssembly.Memory) window.__capturedWasmMemories.push(v);
+          }
+        }
+      }
+    }
+    const res = await _origInstStream.call(WebAssembly, source, imports);
+    const inst = res.instance || res;
+    if (inst && inst.exports) {
+      for (const v of Object.values(inst.exports)) {
+        if (v instanceof WebAssembly.Memory) window.__capturedWasmMemories.push(v);
+      }
+    }
+    return res;
+  };
+}
+</script>
+<script type="module">
+import ThorVG from '/node_modules/@thorvg/webcanvas/dist/webcanvas.esm.js';
+
+// Minimal zero-dependency ZIP extractor using browser's native DecompressionStream('deflate-raw')
+// to extract animations/*.json from a standard dotLottie (.lottie) ZIP container.
+async function extractLottieJsonFromZip(arrayBuffer) {
+  const u8 = new Uint8Array(arrayBuffer);
+  const dv = new DataView(arrayBuffer);
+  let pos = 0;
+  while (pos + 30 <= u8.length) {
+    const sig = dv.getUint32(pos, true);
+    if (sig !== 0x04034b50) break; // PK\x03\x04 local file header
+    const compMethod = dv.getUint16(pos + 8, true);
+    const compSize = dv.getUint32(pos + 18, true);
+    const nameLen = dv.getUint16(pos + 26, true);
+    const extraLen = dv.getUint16(pos + 28, true);
+    const name = new TextDecoder().decode(u8.subarray(pos + 30, pos + 30 + nameLen));
+    const dataStart = pos + 30 + nameLen + extraLen;
+    const dataEnd = dataStart + compSize;
+    if (name.startsWith('animations/') && name.endsWith('.json')) {
+      const slice = u8.subarray(dataStart, dataEnd);
+      if (compMethod === 0) {
+        return slice;
+      } else if (compMethod === 8) {
+        const ds = new DecompressionStream('deflate-raw');
+        const writer = ds.writable.getWriter();
+        writer.write(slice);
+        writer.close();
+        const ab = await new Response(ds.readable).arrayBuffer();
+        return new Uint8Array(ab);
+      }
+      throw new Error('Unsupported ZIP compression method: ' + compMethod);
+    }
+    pos = dataEnd;
+  }
+  throw new Error('No animations/*.json entry found in .lottie archive');
+}
+
+function readPixelsPngBase64(gl, w, h) {
+  const px = new Uint8Array(w * h * 4);
+  gl.readPixels(0, 0, w, h, gl.RGBA, gl.UNSIGNED_BYTE, px);
+  const tmp = document.createElement('canvas');
+  tmp.width = w;
+  tmp.height = h;
+  const ctx = tmp.getContext('2d');
+  const img = ctx.createImageData(w, h);
+  const rowBytes = w * 4;
+  for (let y = 0; y < h; y++) {
+    const srcOff = (h - 1 - y) * rowBytes;
+    img.data.set(px.subarray(srcOff, srcOff + rowBytes), y * rowBytes);
+  }
+  ctx.putImageData(img, 0, 0);
+  return tmp.toDataURL('image/png').split(',')[1];
+}
+
+function totalWasmMemBytes() {
+  const uniq = new Set(window.__capturedWasmMemories);
+  let total = 0;
+  for (const m of uniq) {
+    try { total += m.buffer.byteLength; } catch (_) {}
+  }
+  return total;
+}
+
+window.runBenchmark = async function () {
+  const wasmUrl = '/node_modules/@thorvg/webcanvas/dist/thorvg.wasm';
+
+  // Primary cold load: fetch scene_v1.lottie + ThorVG v1.1 WASM WebGL2 init -> Frame 0 + gl.finish().
+  const tLoad0 = performance.now();
+  const [TVG, lottieBuf] = await Promise.all([
+    ThorVG.init({
+      locateFile: () => wasmUrl,
+      renderer: 'gl',
+    }),
+    fetch('/assets/scene_v1.lottie').then((r) => r.arrayBuffer()),
+  ]);
+  const jsonBytes = await extractLottieJsonFromZip(lottieBuf);
+
+  const canvas = new TVG.Canvas('#c', {
+    width: 1920,
+    height: 1080,
+    enableDevicePixelRatio: false,
+  });
+  const anim = new TVG.Animation();
+  anim.load(jsonBytes);
+  canvas.add(anim.picture);
+  anim.frame(0);
+  canvas.update().render();
+  const gl = window.__capturedGL;
+  if (!gl) throw new Error('ThorVG did not initialize a WebGL2 context!');
+  gl.finish();
+  const cold_load_ms = performance.now() - tLoad0;
+
+  const ext = gl.getExtension('WEBGL_debug_renderer_info');
+  const gpuRenderer = ext ? gl.getParameter(ext.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER);
+
+  function renderFrame(f) {
+    anim.frame(f);
+    canvas.update().render();
+    gl.finish();
+  }
+
+  // 30 warmup frames
+  for (let i = 0; i < 30; i++) {
+    renderFrame(i);
+  }
+
+  // 300 measured frames (0..299)
+  const frame_ms = new Float64Array(300);
+  for (let f = 0; f < 300; f++) {
+    const t0 = performance.now();
+    renderFrame(f);
+    frame_ms[f] = performance.now() - t0;
+  }
+
+  const js_heap_bytes = performance.memory ? performance.memory.usedJSHeapSize : 0;
+  const wasm_mem_bytes = totalWasmMemBytes();
+
+  // Capture parity frames 0, 150, 299 after timing loop completes.
+  const parity_pngs = {};
+  for (const pf of [0, 150, 299]) {
+    renderFrame(pf);
+    parity_pngs[String(pf)] = readPixelsPngBase64(gl, 1920, 1080);
+  }
+
+  // Also measure scene_v1.json cold parse/load time (on top of initialized WASM) for telemetry logging.
+  const tJson0 = performance.now();
+  const rawJsonU8 = new Uint8Array(await (await fetch('/assets/scene_v1.json')).arrayBuffer());
+  const anim2 = new TVG.Animation();
+  anim2.load(rawJsonU8);
+  anim2.frame(0);
+  const json_load_ms = performance.now() - tJson0;
+  anim2.dispose();
+
+  return {
+    engine: 'thorvg_webgl2',
+    thorvg_version: TVG.version || '1.1.4',
+    renderer_backend: canvas.renderer,
+    cold_load_ms,
+    json_load_ms,
+    frame_ms: Array.from(frame_ms),
+    js_heap_bytes,
+    wasm_mem_bytes,
+    gpu_renderer: gpuRenderer,
+    parity_pngs,
+  };
+};
+</script>
+</body>
+</html>

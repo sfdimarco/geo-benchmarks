@@ -1,0 +1,11 @@
+{
+  "name": "geo-benchmarks-browser-webgl2-v1",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Browser WebGL2 vector animation benchmark dependencies for geo-runtime vs ThorVG v1.1 and lottie-web",
+  "dependencies": {
+    "@lottiefiles/dotlottie-web": "0.83.2",
+    "@thorvg/webcanvas": "1.1.4",
+    "lottie-web": "5.13.0"
+  }
+}
