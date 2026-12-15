@@ -113,6 +113,18 @@ python scripts/plot_geo_benchmarks_v1.py
 python scripts/stitch_parity_strip_v1.py
 ```
 
+---
+
+## Suite 3 — Pre-Registered Tokenization Experiment Harness (`tokenization_bench/`, Not Yet Run)
+
+- **Status:** Pre-registered in `tokenization_bench/PREREG.json` (hash-locked by `tokenization_bench/PREREG.json.sha256`); all result cells in `tokenization_bench/results/summary.md` remain `"not yet run"` until a Linux GPU run completes via `bash tokenization_bench/run.sh`.
+- **Honest limitations (what has not been run yet):**
+  - The processor in `tokenization_bench/test_harness.py` is a mock (`MockProcessor`, `mock_smart_resize`); the real `Qwen/Qwen2.5-VL-7B-Instruct` `AutoProcessor` (`min_pixels=784`, `max_pixels=1003520`) has not been run yet (verify on Linux with `python3 scripts/check_real_processor.py`).
+  - Linux has not been run yet (neither the Linux native `#[cfg(target_os = "linux")]` build nor `bash tokenization_bench/run.sh`).
+  - Greedy decoding (`do_sample=False`) makes the 5 trials near-duplicates for accuracy; only Trial 0 is used for paired exact McNemar tests (Holm-Bonferroni corrected across all 12 tests), and the 5 trials are used for timing spread only.
+  - CPU front-end timing is dominated by Python (`Python + NumPy + PIL + ctypes` overhead: pixel diff, pyramid update, region emit, crop, padding, and resize, excluding disk I/O), not the Rust pyramid alone.
+  - Padding crops to multiples of 28 px inflates crop-arm visual tokens over unpadded content; both `padded_tokens` (headline, what the model pays) and `content_tokens` are reported.
+
 ## License
 
 MIT — see [LICENSE](LICENSE).

@@ -2,28 +2,24 @@
 """
 NEW CODE: Pre-registered tokenization experiment harness for Geo's 4-bit occupancy pyramid.
 
-Fixes implemented (all NEW CODE; adapter C ABI in geo-pyramid-adapter/src/lib.rs used as-is):
-  1. Coordinate scoring: converts every arm's predicted (region, x, y) back to full-page pixel
-     coordinates before scoring against Multimodal-Mind2Web bounding_box_rect.
-  2. Resolution parity: every crop arm slices from the step's uniform-scaled canvas (u_rw, u_rh)
-     at identical pixels-per-page-pixel as uniform_grid, then right/bottom zero-pads to a multiple
-     of 28 px without resampling (no 5th uniform_native arm; disclosed in PREREG.json & summary.md).
-  3. Pre-registration: enforces tokenization_bench/PREREG.json before model loading and refuses
-     to run (exit code 2) if CLI arguments differ from PREREG.json.
-  4. Sanity check: checks EVERY changed frame across all trajectories (no 25-frame cap), compares
-     exact region boxes AND resized crop shapes AND processor visual token counts between
-     geo_quadtree(min_depth=5) and changed_tile_skip_raw, and fails if 0 frames were checked.
-  5. Context policy: stateless_steps (documented in PREREG.json & summary.md; tokens/task matches).
-  6. Same-page subset: pre-registered threshold changed_tile_share < 0.25 reported alongside all
-     steps; follow-up consecutive-screen dataset xlangai/AgentNet logged in PREREG.json & summary.md.
-  7. Fair coalescing: logs region count and visual token count for geo_quadtree and
-     changed_tile_skip_downsized side by side on every frame (results/coalescing_comparison.csv.gz)
-     and states plainly when greedy row-major coalescing emits fewer regions.
-  8. Statistics: paired exact two-sided McNemar test for Element Acc and Step SR vs uniform_grid
-     at alpha=0.05 (from PREREG.json) on greedy Trial-0 outcomes; 5 trials measure timing spread.
-  9. Honest labels: CPU front-end timing explicitly labeled as measuring Python + NumPy + PIL +
-     ctypes overhead (pixel diff, pyramid update, region emit, crop/pad/resize), not the pyramid alone.
- 10. Single render_summary_markdown() generator shared by --write-empty-template and real runs.
+Round 3 hardened protocol (adapter C ABI in geo-pyramid-adapter/src/lib.rs used as-is):
+  1. Shared per-step same-page subset flag computed once from the shared change mask and applied
+     to every arm, including uniform_grid.
+  2. Holm-Bonferroni multiple-comparison correction across all 12 exact McNemar tests
+     (3 non-baseline arms x 2 metrics x 2 populations); both raw p and adjusted p reported.
+  3. Strict PREREG.json integrity (SHA256 checked against PREREG.json.sha256) and CLI validation
+     for every pinned parameter: base_seed, arms (exact list & order), alpha, correction method,
+     subset threshold, dataset revision, model revision, trials, max_trajectories, tau, min_depth,
+     and max_new_tokens. Any mismatch exits with code 2 before model loading.
+  4. Records both padded_tokens (headline, what the model pays) and content_tokens (unpadded
+     content area / 784) plus padding overhead ratio per step for every arm.
+  5. Exact full-page coordinate mapping rejecting clicks inside black 28-px padding and missing
+     region indices when 2+ regions exist (pre-registered as misses).
+  6. Full-corpus sanity check covering EVERY t > 0 frame: both arms returning 0 crops counts as an
+     explicit PASS (zero_change_frames_checked); one zero and one non-zero fails; box & token
+     mismatches fail; 0 total frames fails.
+  7. Honest disclosures in summary.md: mock processor in tests, Linux not yet run, greedy decoding
+     uses Trial 0 only for McNemar while 5 trials measure timing, and CPU timing is Python-dominated.
 """
 
 from __future__ import annotations
@@ -55,9 +51,10 @@ NUM_LEAVES = GRID_DIM * GRID_DIM  # 1,024
 PATCH_FACTOR = 28  # Qwen2.5-VL: patch_size=14 * spatial_merge_size=2
 MIN_CROP_PIXELS = PATCH_FACTOR * PATCH_FACTOR  # 784 (1 visual token)
 FULL_MIN_PIXELS = 256 * PATCH_FACTOR * PATCH_FACTOR
-FULL_MAX_PIXELS = 1280 * PATCH_FACTOR * PATCH_FACTOR
-BASE_SEED = 0x6E057A7E
+FULL_MAX_PIXELS = 1280 * PATCH_FACTOR * PATCH_FACTOR  # 1,003,520
+BASE_SEED = 0x6E057A7E  # 1845852798
 DEFAULT_PREREG_PATH = Path(__file__).resolve().parent / "PREREG.json"
+DEFAULT_PREREG_SHA256_PATH = Path(__file__).resolve().parent / "PREREG.json.sha256"
 
 SYSTEM_PROMPT = (
     "You are a GUI web agent. Given the user's task, previous actions, and one or more numbered "
@@ -69,27 +66,83 @@ SYSTEM_PROMPT = (
 
 
 # ---------------------------------------------------------------------------
-# NEW CODE: Pre-registration loader & strict CLI validator (Fix 3)
+# NEW CODE (Fix 3): PREREG.json SHA256 verification & full CLI validation
 # ---------------------------------------------------------------------------
-def load_prereg(path: Path = DEFAULT_PREREG_PATH) -> dict[str, Any]:
-    if not path.is_file():
-        raise FileNotFoundError(f"Pre-registration config missing: {path}")
+def sha256_normalized_text(path: Path) -> str:
+    """SHA256 of LF-normalized file bytes so Windows CRLF checkouts match Linux LF."""
+    raw = path.read_bytes().replace(b"\r\n", b"\n")
+    return hashlib.sha256(raw).hexdigest()
+
+
+def verify_prereg_sha256(
+    prereg_path: Path = DEFAULT_PREREG_PATH,
+    sha256_path: Path = DEFAULT_PREREG_SHA256_PATH,
+) -> str:
+    if not prereg_path.is_file():
+        raise FileNotFoundError(f"Pre-registration config missing: {prereg_path}")
+    if not sha256_path.is_file():
+        raise FileNotFoundError(f"Committed PREREG SHA256 file missing: {sha256_path}")
+    expected = sha256_path.read_text(encoding="utf-8").strip().split()[0].lower()
+    actual = sha256_normalized_text(prereg_path).lower()
+    if actual != expected:
+        raise ValueError(
+            f"Refusing to run: PREREG.json SHA256 mismatch for {prereg_path}:\n"
+            f"  got     : {actual}\n"
+            f"  expected: {expected} (from {sha256_path})"
+        )
+    return actual
+
+
+def load_prereg(
+    path: Path = DEFAULT_PREREG_PATH,
+    sha256_path: Path = DEFAULT_PREREG_SHA256_PATH,
+    verify_hash: bool = True,
+) -> dict[str, Any]:
+    if verify_hash:
+        verify_prereg_sha256(path, sha256_path)
     return json.loads(path.read_text(encoding="utf-8"))
 
 
 def validate_cli_against_prereg(args: argparse.Namespace, prereg: dict[str, Any]) -> None:
-    checks = [
+    """Refuse to run if ANY pre-registered parameter differs from PREREG.json (NEW CODE)."""
+    expected_arms = list(prereg["arms"])
+    got_arms = (
+        [a.strip() for a in args.arms.split(",") if a.strip()]
+        if isinstance(args.arms, str)
+        else list(args.arms)
+    )
+
+    mismatches: list[str] = []
+    scalar_checks: list[tuple[str, Any, Any]] = [
         ("trials", args.trials, int(prereg["trials"])),
-        ("max_trajectories", args.max_trajectories, int(prereg["max_trajectories"])),
+        ("max-trajectories", args.max_trajectories, int(prereg["max_trajectories"])),
         ("tau", args.tau, int(prereg["tau"])),
-        ("min_depth", args.min_depth, int(prereg["min_depth"])),
-        ("max_new_tokens", args.max_new_tokens, int(prereg["max_new_tokens"])),
+        ("min-depth", args.min_depth, int(prereg["min_depth"])),
+        ("max-new-tokens", args.max_new_tokens, int(prereg["max_new_tokens"])),
+        ("base-seed", args.base_seed, int(prereg["base_seed"])),
+        ("correction-method", args.correction_method, str(prereg["stats_correction_method"])),
+        ("dataset-revision", args.dataset_revision, str(prereg["dataset_revision"])),
+        ("model-revision", args.model_revision, str(prereg["model_revision"])),
     ]
-    mismatches = [
-        f"--{name.replace('_', '-')}={got} (PREREG.json requires {want})"
-        for name, got, want in checks
-        if got != want
+    for flag, got, want in scalar_checks:
+        if got != want:
+            mismatches.append(f"--{flag}={got!r} (PREREG.json requires {want!r})")
+
+    float_checks: list[tuple[str, float, float]] = [
+        ("alpha", float(args.alpha), float(prereg["stats_alpha"])),
+        (
+            "subset-threshold",
+            float(args.subset_threshold),
+            float(prereg["same_page_subset_max_changed_tile_share"]),
+        ),
     ]
+    for flag, got, want in float_checks:
+        if not math.isclose(got, want, rel_tol=0.0, abs_tol=1e-12):
+            mismatches.append(f"--{flag}={got} (PREREG.json requires {want})")
+
+    if got_arms != expected_arms:
+        mismatches.append(f"--arms={got_arms} (PREREG.json requires {expected_arms})")
+
     if mismatches:
         raise ValueError(
             "Refusing to run: CLI arguments differ from PREREG.json:\n  - "
@@ -170,8 +223,8 @@ class GeoPyramidAdapter:
 
 
 # ---------------------------------------------------------------------------
-# NEW CODE: Frame-to-32x32 grid mapping, shared pixel-diff change mask,
-#           exact resolution parity (Fix 2), and coordinate mapping (Fix 1).
+# NEW CODE: Frame-to-32x32 grid mapping, shared change mask, resolution parity,
+#           padded_tokens vs content_tokens (Fix 4), and coordinate mapping (Fix 6).
 # ---------------------------------------------------------------------------
 @dataclasses.dataclass(frozen=True)
 class CropMeta:
@@ -182,13 +235,28 @@ class CropMeta:
     native_size: tuple[int, int]  # (cw, ch) in full-page pixels
     content_size: tuple[int, int]  # (scaled_w, scaled_h) before 28-px zero-padding
     resized_size: tuple[int, int]  # (rw, rh) actual PIL image passed to processor (multiples of 28)
-    scale_x: float  # content pixels per full-page x pixel (= u_rw / W)
-    scale_y: float  # content pixels per full-page y pixel (= u_rh / H)
+    scale_x: float  # u_rw / W
+    scale_y: float  # u_rh / H
     side_leaves: int  # side length in 32x32 leaves (1 for single leaf, 32 for full frame)
 
     @property
     def pixels_per_page_pixel(self) -> float:
         return self.scale_x * self.scale_y
+
+    @property
+    def padded_tokens(self) -> int:
+        return (self.resized_size[0] // PATCH_FACTOR) * (self.resized_size[1] // PATCH_FACTOR)
+
+    @property
+    def content_tokens(self) -> float:
+        return (self.content_size[0] * self.content_size[1]) / float(PATCH_FACTOR * PATCH_FACTOR)
+
+
+def compute_padded_and_content_tokens(crop_metas: list[CropMeta]) -> tuple[int, float]:
+    """NEW CODE (Fix 4): Return (padded_tokens, content_tokens) across all regions in one step."""
+    padded = sum(m.padded_tokens for m in crop_metas)
+    content = sum(m.content_tokens for m in crop_metas)
+    return padded, content
 
 
 def grid_edges(length: int, dim: int = GRID_DIM) -> list[int]:
@@ -200,7 +268,7 @@ def compute_change_mask(
     curr_rgb: np.ndarray, prev_rgb: np.ndarray, tau: int
 ) -> np.ndarray:
     """
-    Shared change mask for arms (b) and (c).
+    Shared change mask for all arms (step-level subset classification + crop arms).
     Returns bool[32, 32] where [ty, tx] is True iff max_abs_diff > tau (or tile extends
     past previous frame dimensions when full-page height changes between web steps).
     """
@@ -230,6 +298,40 @@ def compute_change_mask(
     return changed
 
 
+def classify_trajectory_steps(
+    trajectories: list[tuple[str, str, list[dict[str, Any]]]],
+    tau: int,
+    subset_threshold: float,
+) -> dict[tuple[str, str, int], dict[str, Any]]:
+    """
+    NEW CODE (Fix 1): Decide changed_tiles, changed_tile_share, and is_same_page_subset ONCE
+    per (split, annotation_id, step_idx) from the shared change mask, so EVERY arm — including
+    uniform_grid — receives the exact same subset membership flag on every step.
+    """
+    step_meta: dict[tuple[str, str, int], dict[str, Any]] = {}
+    for split, ann_id, steps in trajectories:
+        prev_rgb = None
+        for step_idx, row in enumerate(steps):
+            curr_rgb = np.asarray(row["screenshot"].convert("RGB"), dtype=np.uint8)
+            if step_idx == 0 or prev_rgb is None:
+                step_meta[(split, ann_id, step_idx)] = {
+                    "changed_tiles": NUM_LEAVES,
+                    "changed_tile_share": -1.0,
+                    "is_same_page_subset": False,
+                }
+            else:
+                changed = compute_change_mask(curr_rgb, prev_rgb, tau=tau)
+                cnt = int(changed.sum())
+                share = cnt / float(NUM_LEAVES)
+                step_meta[(split, ann_id, step_idx)] = {
+                    "changed_tiles": cnt,
+                    "changed_tile_share": share,
+                    "is_same_page_subset": bool(0.0 <= share < subset_threshold),
+                }
+            prev_rgb = curr_rgb
+    return step_meta
+
+
 def pad_to_patch_multiple(img: Image.Image, factor: int = PATCH_FACTOR) -> Image.Image:
     """Right/bottom zero-pad PIL image to exact multiples of factor without resampling (NEW CODE)."""
     cw, ch = img.size
@@ -249,10 +351,8 @@ def slice_parity_crop(
     side_leaves: int,
 ) -> tuple[CropMeta, Image.Image]:
     """
-    NEW CODE (Fix 2: Resolution parity).
-    Slices box=(x0,y0,x1,y1) directly from the step's uniform-scaled canvas scaled_full (u_rw, u_rh)
-    so pixels-per-page-pixel equals uniform_grid's (u_rw / W) * (u_rh / H) exactly, then right/bottom
-    zero-pads to a multiple of 28 px without resampling.
+    NEW CODE: Slices box=(x0,y0,x1,y1) directly from the step's uniform-scaled canvas (u_rw, u_rh)
+    at identical pixel scale as uniform_grid, then right/bottom zero-pads to a multiple of 28 px.
     """
     w, h = page_size
     u_rw, u_rh = scaled_full.size
@@ -358,8 +458,6 @@ def build_arm_inputs(
         return crops, changed_cnt, len(crops)
 
     if arm == "changed_tile_skip_downsized":
-        # Non-quadtree greedy row-major maximal square coalescing using the exact same allowed
-        # block sizes (side in {2^(5-min_depth), ..., 2, 1}) and exact same resolution parity.
         rem = changed.copy()
         max_side = 1 << (5 - min_depth)
         sides = []
@@ -380,7 +478,7 @@ def build_arm_inputs(
 
 
 # ---------------------------------------------------------------------------
-# NEW CODE: Prompt assembly, coordinate inversion (Fix 1), and Mind2Web metrics
+# NEW CODE: Prompt assembly, coordinate inversion (Fix 6), and Mind2Web metrics
 # ---------------------------------------------------------------------------
 def build_messages(
     task: str,
@@ -467,11 +565,11 @@ def map_prediction_to_full_page(
     crop_metas: list[CropMeta],
 ) -> tuple[float, float]:
     """
-    NEW CODE (Fix 1: Coordinate scoring).
-    Converts model-predicted (region_idx, pred_x, pred_y) from the received image's pixel space
-    back to full-page coordinates before scoring against ground-truth bounding_box_rect:
-      - Uniform arm (single region with box=(0,0,W,H)): full_x = pred_x / scale_x, full_y = pred_y / scale_y.
-      - Crop arms (region idx with box=(x0,y0,x1,y1)): full_x = x0 + pred_x / scale_x, full_y = y0 + pred_y / scale_y.
+    NEW CODE (Fix 6: Coordinate scoring + pre-registered padding-click miss policy).
+    - Missing region_idx when len(crop_metas) >= 2 -> miss (-1.0, -1.0).
+    - Click in black right/bottom zero-padding (pred_x >= content_w or pred_y >= content_h)
+      or negative coordinate -> miss (-1.0, -1.0).
+    - Valid content click -> full_x = (sx0 + pred_x) / scale_x, full_y = (sy0 + pred_y) / scale_y.
     """
     if not crop_metas or pred_x < 0.0 or pred_y < 0.0:
         return -1.0, -1.0
@@ -483,6 +581,9 @@ def map_prediction_to_full_page(
     if region_idx < 0 or region_idx >= len(crop_metas):
         return -1.0, -1.0
     meta = crop_metas[region_idx]
+    cw_scaled, ch_scaled = meta.content_size
+    if pred_x >= float(cw_scaled) or pred_y >= float(ch_scaled):
+        return -1.0, -1.0
     sx0, sy0 = meta.scaled_origin
     full_x = (float(sx0) + pred_x) / meta.scale_x
     full_y = (float(sy0) + pred_y) / meta.scale_y
@@ -515,7 +616,7 @@ def score_step(
 ) -> tuple[int, int, float, int]:
     has_gt = 1 if gt_boxes else 0
     elem_ok = 0
-    if has_gt:
+    if has_gt and full_x >= 0.0 and full_y >= 0.0:
         for x0, y0, x1, y1 in gt_boxes:
             if x0 <= full_x <= x1 and y0 <= full_y <= y1:
                 elem_ok = 1
@@ -534,7 +635,7 @@ def count_visual_tokens(inputs: dict[str, Any]) -> int:
 
 
 # ---------------------------------------------------------------------------
-# NEW CODE (Fix 8): Paired exact two-sided McNemar test vs uniform_grid
+# NEW CODE (Fix 2): Paired exact McNemar + Holm-Bonferroni across all 12 tests
 # ---------------------------------------------------------------------------
 def _binom_pmf_half(n: int, k: int) -> float:
     if n <= 1000:
@@ -563,8 +664,9 @@ def exact_mcnemar_test(
             "diff": float("nan"),
             "n10_uniform_only": 0,
             "n01_arm_only": 0,
-            "p_value": 1.0,
-            "significant": False,
+            "p_value_raw": 1.0,
+            "p_value_holm": 1.0,
+            "significant_holm": False,
         }
     n10 = sum(1 for u, a in zip(baseline_hits, arm_hits) if u == 1 and a == 0)
     n01 = sum(1 for u, a in zip(baseline_hits, arm_hits) if u == 0 and a == 1)
@@ -584,13 +686,58 @@ def exact_mcnemar_test(
         "diff": a_acc - u_acc,
         "n10_uniform_only": n10,
         "n01_arm_only": n01,
-        "p_value": p_val,
-        "significant": bool(p_val < alpha),
+        "p_value_raw": p_val,
+        "p_value_holm": p_val,
+        "significant_holm": bool(p_val < alpha),
     }
 
 
+def holm_bonferroni_adjust(
+    p_values: list[float], alpha: float
+) -> list[tuple[float, bool]]:
+    """
+    NEW CODE (Fix 2): Step-down Holm-Bonferroni adjusted p-values across a family of m tests.
+    Returns [(p_adj, significant_at_alpha), ...] in the original input order.
+    """
+    m = len(p_values)
+    if m == 0:
+        return []
+    order = sorted(range(m), key=lambda i: p_values[i])
+    adj = [0.0] * m
+    running_max = 0.0
+    for rank, idx in enumerate(order):
+        val = min(1.0, p_values[idx] * (m - rank))
+        running_max = max(running_max, val)
+        adj[idx] = running_max
+    return [(adj[i], bool(adj[i] < alpha)) for i in range(m)]
+
+
+def apply_holm_to_family(
+    stats_all: dict[str, dict[str, Any]],
+    stats_subset: dict[str, dict[str, Any]],
+    arms: list[str],
+    alpha: float,
+    expected_family_size: int,
+) -> None:
+    """NEW CODE (Fix 2): Apply Holm-Bonferroni jointly across all 12 tests (in-place)."""
+    refs: list[dict[str, Any]] = []
+    non_base = [a for a in arms if a != "uniform_grid"]
+    for stats_pop in (stats_all, stats_subset):
+        for arm in non_base:
+            for metric in ("element_acc", "step_sr"):
+                refs.append(stats_pop[arm][metric])
+    if len(refs) != expected_family_size:
+        raise ValueError(
+            f"Expected {expected_family_size} tests in Holm family, got {len(refs)}"
+        )
+    adjusted = holm_bonferroni_adjust([float(r["p_value_raw"]) for r in refs], alpha)
+    for rec, (p_adj, sig) in zip(refs, adjusted):
+        rec["p_value_holm"] = p_adj
+        rec["significant_holm"] = sig
+
+
 # ---------------------------------------------------------------------------
-# NEW CODE (Fix 4): Full-corpus sanity check (no cap, boxes + tokens, fail if 0)
+# NEW CODE (Fix 7): Full-corpus sanity check (handles zero-change frames explicitly)
 # ---------------------------------------------------------------------------
 def verify_sanity_pair(
     split: str,
@@ -606,12 +753,26 @@ def verify_sanity_pair(
     prev_acts: list[str],
     frame_size: tuple[int, int],
     processor: Any,
-) -> None:
+) -> str:
+    """
+    Returns "zero_change" when both arms legitimately return 0 crops, or "changed" when both
+    arms match on counts, exact boxes, resized crop shapes, and processor visual token counts.
+    Raises RuntimeError if only one arm returns 0 crops or any count/box/token disagrees.
+    """
+    if (reg_g == 0) != (reg_r == 0):
+        raise RuntimeError(
+            f"SANITY CHECK FAILED on {split}/{ann_id} step {step_idx}: "
+            f"one arm returned 0 crops while the other returned non-zero "
+            f"(geo reg={reg_g}, raw reg={reg_r})"
+        )
     if cnt_g != cnt_r or reg_g != reg_r:
         raise RuntimeError(
             f"SANITY CHECK FAILED on {split}/{ann_id} step {step_idx}: "
             f"geo(min_depth=5) count=({cnt_g},{reg_g}) != skip_raw count=({cnt_r},{reg_r})"
         )
+    if reg_g == 0 and reg_r == 0:
+        return "zero_change"
+
     boxes_geo = sorted((m.box, m.content_size, m.resized_size) for m, _ in crops_geo)
     boxes_raw = sorted((m.box, m.content_size, m.resized_size) for m, _ in crops_raw)
     if boxes_geo != boxes_raw:
@@ -632,6 +793,7 @@ def verify_sanity_pair(
             f"SANITY CHECK FAILED on {split}/{ann_id} step {step_idx}: "
             f"visual_tokens geo(min_depth=5)={vt_g} != skip_raw={vt_r}"
         )
+    return "changed"
 
 
 def run_sanity_check(
@@ -642,10 +804,11 @@ def run_sanity_check(
     tau: int,
 ) -> dict[str, Any]:
     """
-    NEW CODE (Fix 4): Checks EVERY changed frame across ALL trajectories (no frame cap).
-    Compares exact region boxes AND processor visual token counts. Fails if 0 frames were checked.
+    NEW CODE (Fix 7): Checks EVERY t > 0 frame across ALL trajectories (no cap).
+    Counts both changed frames and zero-change frames explicitly; fails if 0 total frames checked.
     """
-    checked = 0
+    changed_checked = 0
+    zero_change_checked = 0
     for split, ann_id, steps in trajectories:
         prev_rgb = None
         for step_idx, row in enumerate(steps):
@@ -658,33 +821,42 @@ def run_sanity_check(
                 crops_raw, cnt_r, reg_r = build_arm_inputs(
                     "changed_tile_skip_raw", img, curr_rgb, prev_rgb, adapter, tau, 5, smart_resize_fn
                 )
-                if cnt_g > 0 or cnt_r > 0:
-                    task = str(row["confirmed_task"])
-                    prev_acts = list(row.get("action_reprs", [])[:step_idx])
-                    verify_sanity_pair(
-                        split,
-                        ann_id,
-                        step_idx,
-                        crops_geo,
-                        cnt_g,
-                        reg_g,
-                        crops_raw,
-                        cnt_r,
-                        reg_r,
-                        task,
-                        prev_acts,
-                        img.size,
-                        processor,
-                    )
-                    checked += 1
+                task = str(row["confirmed_task"])
+                prev_acts = list(row.get("action_reprs", [])[:step_idx])
+                kind = verify_sanity_pair(
+                    split,
+                    ann_id,
+                    step_idx,
+                    crops_geo,
+                    cnt_g,
+                    reg_g,
+                    crops_raw,
+                    cnt_r,
+                    reg_r,
+                    task,
+                    prev_acts,
+                    img.size,
+                    processor,
+                )
+                if kind == "zero_change":
+                    zero_change_checked += 1
+                else:
+                    changed_checked += 1
             prev_rgb = curr_rgb
-    if checked == 0:
-        raise RuntimeError("SANITY CHECK FAILED: 0 changed frames were checked")
-    return {"status": "PASS", "frames_checked": checked}
+
+    total = changed_checked + zero_change_checked
+    if total == 0:
+        raise RuntimeError("SANITY CHECK FAILED: 0 transition frames (t > 0) were checked")
+    return {
+        "status": "PASS",
+        "total_frames_checked": total,
+        "changed_frames_checked": changed_checked,
+        "zero_change_frames_checked": zero_change_checked,
+    }
 
 
 # ---------------------------------------------------------------------------
-# NEW CODE (Fix 10): Single shared summary.md renderer (empty template & real run)
+# NEW CODE: Single shared summary.md renderer (empty template & real run)
 # ---------------------------------------------------------------------------
 def render_summary_markdown(
     prereg: dict[str, Any],
@@ -700,6 +872,8 @@ def render_summary_markdown(
     arms = list(prereg["arms"])
     thr = float(prereg["same_page_subset_max_changed_tile_share"])
     alpha = float(prereg["stats_alpha"])
+    corr = str(prereg["stats_correction_method"])
+    fam_n = int(prereg["stats_family_size"])
     fu = prereg["followup_consecutive_screen_dataset"]
     is_empty = summary_rows_all is None
 
@@ -713,29 +887,37 @@ def render_summary_markdown(
         f"- Dataset: `{prereg['dataset_id']}` @ `{prereg['dataset_revision']}` (`{', '.join(prereg['dataset_splits'])}`; first `{prereg['max_trajectories']}` trajectories)",
         f"- Trajectory selection: {prereg['trajectory_selection_rule']}",
         f"- Model: `{prereg['model_id']}` @ `{prereg['model_revision']}` (`{prereg['decoding']}`, `max_new_tokens={prereg['max_new_tokens']}`)",
-        f"- Parameters: `tau={prereg['tau']}`, `min_depth={prereg['min_depth']}`, `trials={prereg['trials']}` (timing spread only; accuracy is deterministic greedy), `arms={arms}`",
+        f"- Parameters: `base_seed={prereg['base_seed']}`, `tau={prereg['tau']}`, `min_depth={prereg['min_depth']}`, `trials={prereg['trials']}`, `arms={arms}`",
         f"- Resolution parity policy: {prereg['resolution_parity_policy']}",
+        f"- Padding click policy: {prereg['padding_click_policy']}",
         f"- Context policy: {prereg['context_policy']}",
-        f"- Same-page subset threshold: `t > 0` and `changed_tile_share < {thr}`",
-        f"- Paired significance test: `{prereg['stats_test']}` vs. `uniform_grid` at `alpha={alpha}`",
-        "- CPU front-end timing scope: measures end-to-end Python, NumPy, PIL, and `ctypes` adapter overhead (pixel diff + pyramid update + region emit + crop/pad/resize, excluding disk I/O), not the Rust pyramid alone.",
+        f"- Same-page subset threshold: `t > 0` and `changed_tile_share < {thr}` (computed once per step from the shared change mask and applied to every arm, including `uniform_grid`)",
+        f"- Paired significance test: `{prereg['stats_test']}` vs. `uniform_grid` with `{corr}` correction across all `{fam_n}` tests (`3 arms x 2 metrics x 2 populations`) at family-wise `alpha={alpha}`",
         f"- Follow-up consecutive-screen dataset (not run here): `{fu['dataset_id']}` @ `{fu['revision_sha']}` ({fu['subset']}; {fu['citation']})",
+        "",
+        "## Honest Status & Known Limitations",
+        "- Processor status: unit tests use a mock (`MockProcessor`, `mock_smart_resize`); the real `Qwen/Qwen2.5-VL-7B-Instruct` `AutoProcessor` (`min_pixels=784`, `max_pixels=1003520`) has not been run yet (see `scripts/check_real_processor.py`).",
+        "- Platform status: Linux has not been run yet (neither the Linux native `#[cfg(target_os = \"linux\")]` build nor `bash tokenization_bench/run.sh`).",
+        "- Greedy accuracy trials: greedy decoding (`do_sample=False`) makes the 5 trials near-duplicates for accuracy; only Trial 0 is used for the paired McNemar tests, and the 5 trials are reported for timing spread only.",
+        "- CPU timing scope: CPU front-end timing is dominated by Python (`Python + NumPy + PIL + ctypes` overhead: pixel diff, pyramid update, region emit, crop, padding, and resize, excluding disk I/O), not the Rust pyramid alone.",
+        "- Padding overhead disclosure: padding each crop to a multiple of 28 px inflates crop-arm tokens relative to unpadded content; the headline token columns report `padded_tokens` (what the model really pays), with `content_tokens` and `padded/content` ratio shown alongside.",
         "",
         "## Run Environment & Gates",
         f"- Host: OS=`{env_val('os')}` | Kernel=`{env_val('kernel')}` | CPU=`{env_val('cpu_model')}` | GPU=`{env_val('gpu_model')}`",
         f"- Toolchain: Python=`{env_val('python')}` | rustc=`{env_val('rustc')}` | cargo=`{env_val('cargo')}` | git HEAD=`{env_val('git_head')}`",
-        f"- Sanity check (`geo_quadtree` at `min_depth=5` == `changed_tile_skip_raw` on every changed frame, boxes + tokens): `{ 'not yet run' if sanity is None else json.dumps(sanity) }`",
+        f"- Sanity check (`geo_quadtree` at `min_depth=5` == `changed_tile_skip_raw` on every `t > 0` frame, boxes + tokens + zero-change count): `{ 'not yet run' if sanity is None else json.dumps(sanity) }`",
         f"- Changed-tile share distribution (`t > 0`, min/p25/median/mean/p75/p99/max): `{ 'not yet run' if share_dist is None else json.dumps(share_dist) }`",
         "",
     ]
 
     header = (
-        "| Arm | Timing Trials | Mean Visual Tokens/Frame | P99 Visual Tokens/Frame | "
+        "| Arm | Timing Trials | Mean Padded Visual Tokens/Frame (Headline) | P99 Padded Visual Tokens/Frame | "
+        "Mean Content Visual Tokens/Frame (Unpadded) | Padding Overhead (Padded/Content) | "
         "CPU Front-End Mean ms/Frame (min/med/max) | CPU Front-End P99 ms/Frame (min/med/max) | "
         "CPU Front-End Batch ms (min/med/max) | Inference ms/Step (min/med/max) | "
-        "Total Tokens/Task | Element Acc | Op F1 | Step SR |"
+        "Total Tokens/Task | Element Acc (Trial 0) | Op F1 (Trial 0) | Step SR (Trial 0) |"
     )
-    sep = "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|"
+    sep = "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|"
 
     def append_main_table(title: str, rows: list[dict[str, Any]] | None) -> None:
         lines.append(f"## {title}")
@@ -746,12 +928,13 @@ def render_summary_markdown(
                 lines.append(
                     f"| `{a}` | not yet run | not yet run | not yet run | not yet run | "
                     f"not yet run | not yet run | not yet run | not yet run | not yet run | "
-                    f"not yet run | not yet run |"
+                    f"not yet run | not yet run | not yet run | not yet run |"
                 )
         else:
             for r in rows:
                 lines.append(
-                    f"| `{r['arm']}` | {r['trials']} | {r['mean_vis_tokens']} | {r['p99_vis_tokens']} | "
+                    f"| `{r['arm']}` | {r['trials']} | {r['mean_padded_tokens']} | {r['p99_padded_tokens']} | "
+                    f"{r['mean_content_tokens']} | {r['padding_overhead_ratio']} | "
                     f"{r['cpu_mean_ms_min']} / {r['cpu_mean_ms_median']} / {r['cpu_mean_ms_max']} | "
                     f"{r['cpu_p99_ms_min']} / {r['cpu_p99_ms_median']} / {r['cpu_p99_ms_max']} | "
                     f"{r['cpu_batch_ms_min']} / {r['cpu_batch_ms_median']} / {r['cpu_batch_ms_max']} | "
@@ -766,16 +949,16 @@ def render_summary_markdown(
     def append_stats_table(title: str, stats: dict[str, dict[str, Any]] | None) -> None:
         lines.append(f"## {title}")
         lines.append(
-            f"| Arm vs. `uniform_grid` | Metric | Paired Steps | Uniform Acc | Arm Acc | Diff | n10 (Uniform Only) | n01 (Arm Only) | Exact McNemar p-value | Significant (alpha={alpha}) |"
+            f"| Arm vs. `uniform_grid` | Metric | Paired Steps | Uniform Acc | Arm Acc | Diff | n10 (Uniform Only) | n01 (Arm Only) | Raw McNemar p | Holm-Adjusted p (m={fam_n}) | Significant (Holm, alpha={alpha}) |"
         )
-        lines.append("|---|---|---:|---:|---:|---:|---:|---:|---:|---|")
+        lines.append("|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---|")
         non_base = [a for a in arms if a != "uniform_grid"]
         if stats is None:
             for a in non_base:
                 for metric in ("element_acc", "step_sr"):
                     lines.append(
                         f"| `{a}` | `{metric}` | not yet run | not yet run | not yet run | "
-                        f"not yet run | not yet run | not yet run | not yet run | not yet run |"
+                        f"not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |"
                     )
         else:
             for a in non_base:
@@ -784,25 +967,24 @@ def render_summary_markdown(
                     lines.append(
                         f"| `{a}` | `{metric}` | {s['n_steps']} | {s['uniform_acc']:.4f} | "
                         f"{s['arm_acc']:.4f} | {s['diff']:+.4f} | {s['n10_uniform_only']} | "
-                        f"{s['n01_arm_only']} | {s['p_value']:.6g} | {s['significant']} |"
+                        f"{s['n01_arm_only']} | {s['p_value_raw']:.6g} | {s['p_value_holm']:.6g} | {s['significant_holm']} |"
                     )
         lines.append("")
 
-    append_stats_table("Paired Statistical Comparison vs. `uniform_grid` (All Steps)", stats_all)
+    append_stats_table("Paired Statistical Comparison vs. `uniform_grid` (All Steps, Trial 0)", stats_all)
     append_stats_table(
-        f"Paired Statistical Comparison vs. `uniform_grid` (Same-Page Subset < {thr})",
+        f"Paired Statistical Comparison vs. `uniform_grid` (Same-Page Subset < {thr}, Trial 0)",
         stats_subset,
     )
 
     lines.append("## Fair Coalescing Comparison (`geo_quadtree` vs. `changed_tile_skip_downsized`)")
-    lines.append(
-        "| Metric | `geo_quadtree` | `changed_tile_skip_downsized` | Note |"
-    )
+    lines.append("| Metric | `geo_quadtree` | `changed_tile_skip_downsized` | Note |")
     lines.append("|---|---:|---:|---|")
     if coalescing_summary is None:
         lines.append("| Mean regions / changed frame | not yet run | not yet run | not yet run |")
         lines.append("| Median regions / changed frame | not yet run | not yet run | not yet run |")
-        lines.append("| Mean visual tokens / changed frame | not yet run | not yet run | not yet run |")
+        lines.append("| Mean padded visual tokens / changed frame | not yet run | not yet run | not yet run |")
+        lines.append("| Mean content visual tokens / changed frame | not yet run | not yet run | not yet run |")
         lines.append("| Frames where greedy < Geo regions | not yet run | not yet run | not yet run |")
     else:
         cs = coalescing_summary
@@ -818,7 +1000,10 @@ def render_summary_markdown(
             f"| Median regions / changed frame | {cs['geo_median_regions']:.1f} | {cs['greedy_median_regions']:.1f} | - |"
         )
         lines.append(
-            f"| Mean visual tokens / changed frame | {cs['geo_mean_vis_tokens']:.2f} | {cs['greedy_mean_vis_tokens']:.2f} | - |"
+            f"| Mean padded visual tokens / changed frame | {cs['geo_mean_padded_tokens']:.2f} | {cs['greedy_mean_padded_tokens']:.2f} | Headline (model pays) |"
+        )
+        lines.append(
+            f"| Mean content visual tokens / changed frame | {cs['geo_mean_content_tokens']:.2f} | {cs['greedy_mean_content_tokens']:.2f} | Unpadded content |"
         )
         lines.append(
             f"| Frames where greedy < Geo regions | {cs['frames_greedy_fewer']} / {cs['total_changed_frames']} ({100.0 * cs['frac_greedy_fewer']:.2f}%) | - | Per-frame pairs logged in `coalescing_comparison.csv.gz` |"
@@ -828,7 +1013,7 @@ def render_summary_markdown(
 
 
 # ---------------------------------------------------------------------------
-# Environment capture & dataset loading
+# Environment capture, dataset loading, summarization & stats
 # ---------------------------------------------------------------------------
 def read_cpu_model() -> str:
     cpuinfo = Path("/proc/cpuinfo")
@@ -850,7 +1035,7 @@ def sha256_file(path: Path) -> str:
 
 
 def capture_env(
-    results_dir: Path, adapter_lib: Path, prereg_path: Path, prereg: dict[str, Any], gpu_name: str
+    results_dir: Path, adapter_lib: Path, prereg_path: Path, prereg: dict[str, Any], prereg_sha: str, gpu_name: str
 ) -> dict[str, Any]:
     repo_root = Path(__file__).resolve().parent.parent
 
@@ -871,7 +1056,7 @@ def capture_env(
         "cargo": cmd_out(["cargo", "--version"]),
         "git_head": cmd_out(["git", "rev-parse", "HEAD"]),
         "prereg_path": str(prereg_path),
-        "prereg_sha256": sha256_file(prereg_path),
+        "prereg_sha256": prereg_sha,
         "prereg": prereg,
         "adapter_lib": str(adapter_lib),
         "adapter_lib_sha256": sha256_file(adapter_lib),
@@ -917,11 +1102,11 @@ def summarize_records(
         per_trial_cpu_batch = []
         per_trial_gpu_mean = []
 
-        # Deterministic metrics taken from Trial 0 (greedy decoding & deterministic front-end).
         t0_recs = [
             r for r in trial_records_by_arm[arm][0] if (not subset_only or r["is_same_page_subset"])
         ]
-        v_arr = np.asarray([r["visual_tokens"] for r in t0_recs], dtype=np.float64)
+        p_arr = np.asarray([r["padded_tokens"] for r in t0_recs], dtype=np.float64)
+        ct_arr = np.asarray([r["content_tokens"] for r in t0_recs], dtype=np.float64)
         by_task: dict[str, int] = defaultdict(int)
         for r in t0_recs:
             by_task[f"{r['split']}/{r['annotation_id']}"] += int(r["total_input_tokens"])
@@ -952,12 +1137,18 @@ def summarize_records(
         cb_lo, cb_med, cb_hi = fmt_spread(per_trial_cpu_batch)
         gm_lo, gm_med, gm_hi = fmt_spread(per_trial_gpu_mean)
 
+        tot_padded = float(p_arr.sum()) if p_arr.size else 0.0
+        tot_content = float(ct_arr.sum()) if ct_arr.size else 0.0
+        overhead = (tot_padded / tot_content) if tot_content > 0.0 else float("nan")
+
         rows.append(
             {
                 "arm": arm,
                 "trials": len(trial_records_by_arm[arm]),
-                "mean_vis_tokens": f"{float(v_arr.mean()):.2f}" if v_arr.size else "n/a",
-                "p99_vis_tokens": f"{float(np.percentile(v_arr, 99.0)):.2f}" if v_arr.size else "n/a",
+                "mean_padded_tokens": f"{float(p_arr.mean()):.2f}" if p_arr.size else "n/a",
+                "p99_padded_tokens": f"{float(np.percentile(p_arr, 99.0)):.2f}" if p_arr.size else "n/a",
+                "mean_content_tokens": f"{float(ct_arr.mean()):.2f}" if ct_arr.size else "n/a",
+                "padding_overhead_ratio": f"{overhead:.3f}x" if not math.isnan(overhead) else "n/a",
                 "cpu_mean_ms_min": cm_lo,
                 "cpu_mean_ms_median": cm_med,
                 "cpu_mean_ms_max": cm_hi,
@@ -1013,6 +1204,7 @@ def compute_paired_stats(
 def main() -> int:
     parser = argparse.ArgumentParser(description="Pre-registered Geo tokenization benchmark.")
     parser.add_argument("--prereg", type=Path, default=DEFAULT_PREREG_PATH)
+    parser.add_argument("--prereg-sha256", type=Path, default=DEFAULT_PREREG_SHA256_PATH)
     parser.add_argument(
         "--adapter-lib",
         type=Path,
@@ -1032,6 +1224,13 @@ def main() -> int:
     parser.add_argument("--tau", type=int, default=None)
     parser.add_argument("--min-depth", type=int, default=None)
     parser.add_argument("--max-new-tokens", type=int, default=None)
+    parser.add_argument("--base-seed", type=int, default=None)
+    parser.add_argument("--arms", type=str, default=None)
+    parser.add_argument("--alpha", type=float, default=None)
+    parser.add_argument("--correction-method", type=str, default=None)
+    parser.add_argument("--subset-threshold", type=float, default=None)
+    parser.add_argument("--dataset-revision", type=str, default=None)
+    parser.add_argument("--model-revision", type=str, default=None)
     parser.add_argument(
         "--write-empty-template",
         action="store_true",
@@ -1039,9 +1238,13 @@ def main() -> int:
     )
     args = parser.parse_args()
 
-    prereg = load_prereg(args.prereg)
+    try:
+        prereg_sha = verify_prereg_sha256(args.prereg, args.prereg_sha256)
+        prereg = load_prereg(args.prereg, args.prereg_sha256, verify_hash=False)
+    except (FileNotFoundError, ValueError) as exc:
+        print(str(exc), file=sys.stderr, flush=True)
+        return 2
 
-    # Fill defaults from PREREG.json; any explicit CLI override differing from PREREG.json is rejected.
     if args.trials is None:
         args.trials = int(prereg["trials"])
     if args.max_trajectories is None:
@@ -1052,6 +1255,20 @@ def main() -> int:
         args.min_depth = int(prereg["min_depth"])
     if args.max_new_tokens is None:
         args.max_new_tokens = int(prereg["max_new_tokens"])
+    if args.base_seed is None:
+        args.base_seed = int(prereg["base_seed"])
+    if args.arms is None:
+        args.arms = ",".join(prereg["arms"])
+    if args.alpha is None:
+        args.alpha = float(prereg["stats_alpha"])
+    if args.correction_method is None:
+        args.correction_method = str(prereg["stats_correction_method"])
+    if args.subset_threshold is None:
+        args.subset_threshold = float(prereg["same_page_subset_max_changed_tile_share"])
+    if args.dataset_revision is None:
+        args.dataset_revision = str(prereg["dataset_revision"])
+    if args.model_revision is None:
+        args.model_revision = str(prereg["model_revision"])
 
     try:
         validate_cli_against_prereg(args, prereg)
@@ -1072,7 +1289,7 @@ def main() -> int:
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
     gpu_name = torch.cuda.get_device_name(0) if device == "cuda" else "none (CPU)"
-    env_info = capture_env(args.results_dir, args.adapter_lib, args.prereg, prereg, gpu_name)
+    env_info = capture_env(args.results_dir, args.adapter_lib, args.prereg, prereg, prereg_sha, gpu_name)
 
     adapter = GeoPyramidAdapter(args.adapter_lib)
     try:
@@ -1084,6 +1301,10 @@ def main() -> int:
         trajectories = load_trajectories(prereg)
         total_frames = sum(len(steps) for _, _, steps in trajectories)
         print(f"Loaded {len(trajectories)} trajectories ({total_frames} frames).", flush=True)
+
+        # Fix 1: Decide shared changed_tiles / share / is_same_page_subset ONCE per step for ALL arms.
+        subset_thr = float(prereg["same_page_subset_max_changed_tile_share"])
+        step_meta = classify_trajectory_steps(trajectories, tau=args.tau, subset_threshold=subset_thr)
 
         print(f"Loading {prereg['model_id']}@{prereg['model_revision']} on {device} ({gpu_name})...", flush=True)
         processor = AutoProcessor.from_pretrained(
@@ -1105,11 +1326,16 @@ def main() -> int:
         print(f"Sanity check: {sanity}", flush=True)
 
         arms = list(prereg["arms"])
-        subset_thr = float(prereg["same_page_subset_max_changed_tile_share"])
         alpha = float(prereg["stats_alpha"])
+        family_size = int(prereg["stats_family_size"])
+        base_seed = int(prereg["base_seed"])
 
         trial_records_by_arm: dict[str, list[list[dict[str, Any]]]] = {a: [] for a in arms}
-        all_changed_shares: list[float] = []
+        all_changed_shares = [
+            m["changed_tile_share"]
+            for (_, _, s_idx), m in sorted(step_meta.items())
+            if s_idx > 0 and m["changed_tile_share"] >= 0.0
+        ]
 
         frame_fields = [
             "trial",
@@ -1123,7 +1349,9 @@ def main() -> int:
             "changed_tile_share",
             "is_same_page_subset",
             "emitted_regions",
-            "visual_tokens",
+            "padded_tokens",
+            "content_tokens",
+            "padding_overhead_ratio",
             "total_input_tokens",
             "cpu_frontend_ms",
             "gpu_inference_ms",
@@ -1135,7 +1363,7 @@ def main() -> int:
 
         for trial in range(args.trials):
             arm_order = list(arms)
-            random.Random(BASE_SEED + trial).shuffle(arm_order)
+            random.Random(base_seed + trial).shuffle(arm_order)
             raw_path = args.results_dir / f"per_frame_trial_{trial}.csv.gz"
             print(f"\n=== Trial {trial + 1}/{args.trials} (order: {arm_order}) ===", flush=True)
 
@@ -1153,11 +1381,12 @@ def main() -> int:
                             gt_op, gt_val, gt_boxes = parse_ground_truth(row)
                             task = str(row["confirmed_task"])
                             prev_acts = list(row.get("action_reprs", [])[:step_idx])
+                            smeta = step_meta[(split, ann_id, step_idx)]
 
                             # Timed CPU front-end: Python + NumPy + PIL + ctypes overhead
                             # (diff + pyramid update + region emit + crop/pad/resize; excludes disk I/O).
                             t_cpu0 = time.perf_counter_ns()
-                            crops, changed_cnt, reg_cnt = build_arm_inputs(
+                            crops, _, reg_cnt = build_arm_inputs(
                                 arm,
                                 img,
                                 curr_rgb,
@@ -1170,14 +1399,8 @@ def main() -> int:
                             t_cpu1 = time.perf_counter_ns()
                             cpu_ms = (t_cpu1 - t_cpu0) / 1e6
 
-                            share = (
-                                (changed_cnt / NUM_LEAVES)
-                                if (step_idx > 0 and changed_cnt >= 0)
-                                else -1.0
-                            )
-                            is_sub = bool(step_idx > 0 and 0.0 <= share < subset_thr)
-                            if trial == 0 and arm == "geo_quadtree" and share >= 0.0:
-                                all_changed_shares.append(share)
+                            crop_metas = [m for m, _ in crops]
+                            exp_padded, content_toks = compute_padded_and_content_tokens(crop_metas)
 
                             msgs, pil_imgs = build_messages(task, prev_acts, img.size, crops)
                             prompt_txt = processor.apply_chat_template(
@@ -1188,8 +1411,14 @@ def main() -> int:
                                 images=pil_imgs or None,
                                 return_tensors="pt",
                             )
-                            v_tok = count_visual_tokens(inputs)
+                            padded_toks = count_visual_tokens(inputs)
+                            if padded_toks != exp_padded:
+                                raise RuntimeError(
+                                    f"Processor visual token mismatch on {arm} {split}/{ann_id} step {step_idx}: "
+                                    f"processor={padded_toks} != expected_padded={exp_padded}"
+                                )
                             t_tok = int(inputs["input_ids"].shape[1])
+                            pad_ratio = (padded_toks / content_toks) if content_toks > 0.0 else 1.0
 
                             inputs_dev = {k: v.to(device) for k, v in inputs.items()}
                             if device == "cuda":
@@ -1210,7 +1439,7 @@ def main() -> int:
                             pred_txt = processor.batch_decode(gen_ids, skip_special_tokens=True)[0]
                             p_op, p_reg, p_x, p_y, p_val = parse_prediction(pred_txt)
                             full_x, full_y = map_prediction_to_full_page(
-                                p_reg, p_x, p_y, [m for m, _ in crops]
+                                p_reg, p_x, p_y, crop_metas
                             )
                             has_gt, elem_ok, op_f1, step_ok = score_step(
                                 p_op, full_x, full_y, p_val, gt_op, gt_val, gt_boxes
@@ -1224,11 +1453,13 @@ def main() -> int:
                                 "step_idx": step_idx,
                                 "width": img.size[0],
                                 "height": img.size[1],
-                                "changed_tiles": changed_cnt,
-                                "changed_tile_share": share,
-                                "is_same_page_subset": is_sub,
+                                "changed_tiles": int(smeta["changed_tiles"]),
+                                "changed_tile_share": float(smeta["changed_tile_share"]),
+                                "is_same_page_subset": bool(smeta["is_same_page_subset"]),
                                 "emitted_regions": reg_cnt,
-                                "visual_tokens": v_tok,
+                                "padded_tokens": padded_toks,
+                                "content_tokens": content_toks,
+                                "padding_overhead_ratio": pad_ratio,
                                 "total_input_tokens": t_tok,
                                 "cpu_frontend_ms": cpu_ms,
                                 "gpu_inference_ms": gpu_ms,
@@ -1241,8 +1472,14 @@ def main() -> int:
                             writer.writerow(
                                 {
                                     **rec,
-                                    "changed_tile_share": f"{share:.6f}" if share >= 0.0 else "",
-                                    "is_same_page_subset": 1 if is_sub else 0,
+                                    "changed_tile_share": (
+                                        f"{rec['changed_tile_share']:.6f}"
+                                        if rec["changed_tile_share"] >= 0.0
+                                        else ""
+                                    ),
+                                    "is_same_page_subset": 1 if rec["is_same_page_subset"] else 0,
+                                    "content_tokens": f"{content_toks:.4f}",
+                                    "padding_overhead_ratio": f"{pad_ratio:.4f}",
                                     "cpu_frontend_ms": f"{cpu_ms:.4f}",
                                     "gpu_inference_ms": f"{gpu_ms:.3f}",
                                     "op_f1": f"{op_f1:.4f}",
@@ -1252,7 +1489,7 @@ def main() -> int:
 
                     trial_records_by_arm[arm].append(arm_recs)
 
-        # Side-by-side fair coalescing log (Fix 7) on Trial 0 changed frames.
+        # Side-by-side fair coalescing log on Trial 0 changed frames.
         t0_geo = {
             (r["split"], r["annotation_id"], r["step_idx"]): r
             for r in trial_records_by_arm["geo_quadtree"][0]
@@ -1267,8 +1504,10 @@ def main() -> int:
         coal_path = args.results_dir / "coalescing_comparison.csv.gz"
         geo_regs_list: list[int] = []
         greedy_regs_list: list[int] = []
-        geo_vtoks_list: list[int] = []
-        greedy_vtoks_list: list[int] = []
+        geo_pad_list: list[int] = []
+        greedy_pad_list: list[int] = []
+        geo_cnt_list: list[float] = []
+        greedy_cnt_list: list[float] = []
         fewer_cnt = 0
         with gzip.open(coal_path, "wt", newline="", encoding="utf-8") as cfh:
             cw = csv.DictWriter(
@@ -1282,9 +1521,11 @@ def main() -> int:
                     "geo_regions",
                     "greedy_regions",
                     "region_delta_geo_minus_greedy",
-                    "geo_visual_tokens",
-                    "greedy_visual_tokens",
-                    "token_delta_geo_minus_greedy",
+                    "geo_padded_tokens",
+                    "greedy_padded_tokens",
+                    "padded_token_delta_geo_minus_greedy",
+                    "geo_content_tokens",
+                    "greedy_content_tokens",
                 ],
             )
             cw.writeheader()
@@ -1293,12 +1534,16 @@ def main() -> int:
                 dr = t0_greedy[k]
                 geo_r = int(gr["emitted_regions"])
                 grd_r = int(dr["emitted_regions"])
-                geo_v = int(gr["visual_tokens"])
-                grd_v = int(dr["visual_tokens"])
+                geo_p = int(gr["padded_tokens"])
+                grd_p = int(dr["padded_tokens"])
+                geo_c = float(gr["content_tokens"])
+                grd_c = float(dr["content_tokens"])
                 geo_regs_list.append(geo_r)
                 greedy_regs_list.append(grd_r)
-                geo_vtoks_list.append(geo_v)
-                greedy_vtoks_list.append(grd_v)
+                geo_pad_list.append(geo_p)
+                greedy_pad_list.append(grd_p)
+                geo_cnt_list.append(geo_c)
+                greedy_cnt_list.append(grd_c)
                 if grd_r < geo_r:
                     fewer_cnt += 1
                 cw.writerow(
@@ -1311,9 +1556,11 @@ def main() -> int:
                         "geo_regions": geo_r,
                         "greedy_regions": grd_r,
                         "region_delta_geo_minus_greedy": geo_r - grd_r,
-                        "geo_visual_tokens": geo_v,
-                        "greedy_visual_tokens": grd_v,
-                        "token_delta_geo_minus_greedy": geo_v - grd_v,
+                        "geo_padded_tokens": geo_p,
+                        "greedy_padded_tokens": grd_p,
+                        "padded_token_delta_geo_minus_greedy": geo_p - grd_p,
+                        "geo_content_tokens": f"{geo_c:.4f}",
+                        "greedy_content_tokens": f"{grd_c:.4f}",
                     }
                 )
 
@@ -1323,8 +1570,10 @@ def main() -> int:
             "greedy_mean_regions": float(np.mean(greedy_regs_list)) if greedy_regs_list else 0.0,
             "geo_median_regions": float(np.median(geo_regs_list)) if geo_regs_list else 0.0,
             "greedy_median_regions": float(np.median(greedy_regs_list)) if greedy_regs_list else 0.0,
-            "geo_mean_vis_tokens": float(np.mean(geo_vtoks_list)) if geo_vtoks_list else 0.0,
-            "greedy_mean_vis_tokens": float(np.mean(greedy_vtoks_list)) if greedy_vtoks_list else 0.0,
+            "geo_mean_padded_tokens": float(np.mean(geo_pad_list)) if geo_pad_list else 0.0,
+            "greedy_mean_padded_tokens": float(np.mean(greedy_pad_list)) if greedy_pad_list else 0.0,
+            "geo_mean_content_tokens": float(np.mean(geo_cnt_list)) if geo_cnt_list else 0.0,
+            "greedy_mean_content_tokens": float(np.mean(greedy_cnt_list)) if greedy_cnt_list else 0.0,
             "frames_greedy_fewer": fewer_cnt,
             "frac_greedy_fewer": (fewer_cnt / len(coal_keys)) if coal_keys else 0.0,
         }
@@ -1335,6 +1584,7 @@ def main() -> int:
         trial0_by_arm = {a: trial_records_by_arm[a][0] for a in arms}
         stats_all = compute_paired_stats(arms, trial0_by_arm, alpha=alpha, subset_only=False)
         stats_subset = compute_paired_stats(arms, trial0_by_arm, alpha=alpha, subset_only=True)
+        apply_holm_to_family(stats_all, stats_subset, arms, alpha=alpha, expected_family_size=family_size)
 
         for fname, rows in (
             ("summary.csv", summary_rows_all),
@@ -1346,7 +1596,16 @@ def main() -> int:
                 w_csv.writerows(rows)
 
         (args.results_dir / "stats_mcnemar.json").write_text(
-            json.dumps({"all_steps": stats_all, "same_page_subset": stats_subset}, indent=2),
+            json.dumps(
+                {
+                    "correction": prereg["stats_correction_method"],
+                    "family_size": family_size,
+                    "alpha": alpha,
+                    "all_steps": stats_all,
+                    "same_page_subset": stats_subset,
+                },
+                indent=2,
+            ),
             encoding="utf-8",
         )
 
@@ -1381,7 +1640,11 @@ def main() -> int:
             coalescing_summary=coalescing_summary,
         )
         (args.results_dir / "summary.md").write_text(md, encoding="utf-8")
-        print(f"\nWrote summary.csv, summary_same_page_subset.csv, stats_mcnemar.json, coalescing_comparison.csv.gz, and summary.md", flush=True)
+        print(
+            "\nWrote summary.csv, summary_same_page_subset.csv, stats_mcnemar.json, "
+            "coalescing_comparison.csv.gz, and summary.md",
+            flush=True,
+        )
     finally:
         adapter.close()
     return 0

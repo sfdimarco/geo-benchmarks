@@ -1,6 +1,6 @@
 {
-  "schema_version": 1,
-  "note": "NEW CODE: Pre-registered protocol for Geo tokenization benchmark. CLI args differing from this file are rejected before model loading.",
+  "schema_version": 2,
+  "note": "NEW CODE: Pre-registered protocol for Geo tokenization benchmark. CLI args or modified PREREG.json files differing from the committed SHA256 are rejected (exit 2) before model loading.",
   "dataset_id": "osunlp/Multimodal-Mind2Web",
   "dataset_revision": "1b4c6a8cf9f77b7a5e0d641959935c80c4a05889",
   "dataset_splits": [
@@ -14,6 +14,7 @@
   "model_revision": "cc594898137f460bfe9f0759e9844b3ce807cfb5",
   "decoding": "greedy (do_sample=False)",
   "max_new_tokens": 64,
+  "base_seed": 1845852798,
   "trials": 5,
   "tau": 8,
   "min_depth": 2,
@@ -23,11 +24,14 @@
     "changed_tile_skip_raw",
     "changed_tile_skip_downsized"
   ],
-  "resolution_parity_policy": "uniform_scaled_padded_to_28: on every step, compute uniform_grid dimensions (u_rw, u_rh) via smart_resize(H, W, factor=28, min_pixels=256*784, max_pixels=1280*784), pre-scale the page once to (u_rw, u_rh), slice every crop arm region from that scaled canvas at identical pixels-per-page-pixel (u_rw * u_rh) / (W * H), and right/bottom zero-pad each crop to a multiple of 28 px without resampling. No 5th uniform_native arm is included.",
+  "resolution_parity_policy": "uniform_scaled_padded_to_28: on every step, compute uniform_grid dimensions (u_rw, u_rh) via smart_resize(H, W, factor=28, min_pixels=256*784, max_pixels=1280*784), pre-scale the page once to (u_rw, u_rh), slice every crop arm region from that scaled canvas at identical pixels-per-page-pixel (u_rw * u_rh) / (W * H), and right/bottom zero-pad each crop to a multiple of 28 px without resampling. No 5th uniform_native arm is included. Both padded_tokens (what the model pays, headline) and content_tokens (unpadded content area / 784) are reported.",
+  "padding_click_policy": "miss: any predicted (x, y) falling inside right/bottom zero-padding (x < 0, y < 0, x >= content_w, or y >= content_h) or missing/invalid region index when 2+ regions exist maps to (-1.0, -1.0) and scores as element_correct=0, step_success=0.",
   "context_policy": "stateless_steps: each step sends only the current step's visual input(s) plus up to 5 previous action_reprs text strings (no prior frame images retained in context). Frame 0 of each trajectory sends the full uniform-scaled frame in all arms. Total tokens per task equals the sum of total_input_tokens across all steps in that trajectory.",
   "same_page_subset_max_changed_tile_share": 0.25,
   "stats_test": "exact_two_sided_mcnemar",
   "stats_alpha": 0.05,
+  "stats_correction_method": "holm_bonferroni",
+  "stats_family_size": 12,
   "followup_consecutive_screen_dataset": {
     "dataset_id": "xlangai/AgentNet",
     "subset": "agentnet_ubuntu_5k.jsonl + ubuntu_images/ (1920x1080 consecutive Ubuntu desktop recordings)",
