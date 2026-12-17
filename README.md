@@ -18,19 +18,20 @@ Reproducible native Rust and browser WebGL2 head-to-head benchmarks for [geo-run
   - `geo_native_v2` verifies `heap_allocs_measured = 0` inside the 1,000-step loop via an instrumented counting `GlobalAlloc`.
   - Decoupling `coords: [u32; 65536]` (256 KiB) from `u16`-only 64-byte `LeafBlock`s (`2,841` live blocks = `178.3 KiB`, `436 KiB` total hot working set) fits the active index inside Zen 2's 512 KiB L2 cache and eliminates scattered block writes on the ~97.4% same-tile moves.
 
-### Results (`native_spatial_v2/unified_results_v2.csv`)
+### Results (`native_spatial_v2/unified_results_v2.csv`, medians of 5 runs)
 
-| engine | file_bytes | cold_load_ms | mean_ns_step | p50_ns_step | p99_ns_step | p999_ns_step | max_ns_step | peak_rss_mb | total_matches | checksum_u64 |
+| engine | trials | file_bytes | cold_load_ms | mean_ns_step | p50_ns_step | p99_ns_step | peak_rss_mb | heap_allocs_measured | total_matches | checksum_u64 |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| geo_native_v1 | 217729 | 1.128 | 76951.8 | 74400.0 | 119061.0 | 214704.6 | 219300.0 | 5.648 | 1314052 | 9208689972359191885 |
-| **geo_native_v2** | **217729** | **1.010** | **16981.9** | **14000.0** | **32500.0** | **166636.0** | **302500.0** | **4.375** | **1314052** | **9208689972359191885** |
-| rstar_native_v2 | 524288 | 13.741 | 4320053.3 | 4257550.0 | 5501954.0 | 6250724.1 | 7273800.0 | 17.145 | 1314052 | 9208689972359191885 |
-| rusqlite_native_v2 | 524288 | 276.324 | 73703008.2 | 72567950.0 | 97940901.0 | 140596778.0 | 143372000.0 | 15.281 | 1314052 | 9208689972359191885 |
+| **geo_native_v2** | **5** | **217729** | **1.175** | **18239.7** | **14550.0** | **42240.0** | **4.383** | **0** | **1314052** | **9208689972359191885** |
+| grid_native_v2 | 5 | 524288 | 1.697 | 46767.8 | 41400.0 | 129006.0 | 5.652 | 0 | 1314052 | 9208689972359191885 |
+| rstar_native_v2 | 5 | 524288 | 13.889 | 4867275.4 | 4695250.0 | 7906184.0 | 17.125 | n/a | 1314052 | 9208689972359191885 |
+| rusqlite_native_v2 | 5 | 524288 | 307.270 | 76644442.0 | 75329050.0 | 91355443.0 | 14.789 | n/a | 1314052 | 9208689972359191885 |
 
-**Key Native Multiples (`geo_native_v2` vs. baselines):**
-- **vs. `geo_native_v1`:** **4.53x faster** mean (`76.95 µs -> 16.98 µs`), **5.31x faster** P50 (`74.40 µs -> 14.00 µs`), **3.66x faster** P99, **1.29x lower** Peak RSS.
-- **vs. `rstar_native_v2` (`rstar 0.14.0`, OMT `bulk_load` + dynamic `remove`/`insert`):** **254.4x faster** mean, **304.1x faster** P50, **169.3x faster** P99, **13.6x faster** cold load, **3.92x lower** Peak RSS, **2.41x smaller** file.
-- **vs. `rusqlite_native_v2` (`rusqlite 0.44.0`, bundled SQLite 3.55.0 `rtree_i32`, batched `BEGIN..COMMIT` + `prepare_cached`):** **4,340.1x faster** mean, **5,183.4x faster** P50, **3,013.6x faster** P99, **273.6x faster** cold load, **3.49x lower** Peak RSS, **2.41x smaller** file.
+**Key Native Multiples (`geo_native_v2` vs. baselines, from the medians above):**
+- **vs. `geo_native_v1` (one earlier run, not in the 5-run CSV):** **4.53x faster** mean (`76.95 µs -> 16.98 µs`), **5.31x faster** P50 (`74.40 µs -> 14.00 µs`), **3.66x faster** P99, **1.29x lower** Peak RSS.
+- **vs. `grid_native_v2` (uniform spatial hash grid):** **2.6x faster** mean, **2.8x faster** P50, **3.1x faster** P99, **1.4x faster** cold load, **1.29x lower** Peak RSS, **2.41x smaller** file.
+- **vs. `rstar_native_v2` (`rstar 0.14.0`, OMT `bulk_load` + dynamic `remove`/`insert`):** **266.9x faster** mean, **322.7x faster** P50, **187.2x faster** P99, **11.8x faster** cold load, **3.91x lower** Peak RSS, **2.41x smaller** file.
+- **vs. `rusqlite_native_v2` (`rusqlite 0.44.0`, bundled SQLite 3.55.0 `rtree_i32`, batched `BEGIN..COMMIT` + `prepare_cached`):** **4,202.1x faster** mean, **5,177.3x faster** P50, **2,162.8x faster** P99, **261.5x faster** cold load, **3.37x lower** Peak RSS, **2.41x smaller** file.
 
 ---
 
@@ -41,21 +42,21 @@ Reproducible native Rust and browser WebGL2 head-to-head benchmarks for [geo-run
 - **Scene (`SEED = 0x6E057A7E`):** `1920 × 1080` @ 60fps, `300` frames (`30` warmup + `300` measured), **`4,096` animated vector primitives** (`1,366` rectangles, `1,365` circles, `1,365` convex 4-point closed paths) with solid fills and animated stroke-width, rotation, and translation keyframes exported from a single generator into `.geo`, Lottie JSON / `.lottie` ZIP, and SVG.
 - **GPU Synchronization:** WebGL2 contenders (`geo_wasm_webgl2`, `thorvg_webgl2`) call `gl.finish()` at the end of every timed frame; `lottie_web_canvas` forces synchronous Skia 2D flush via `getImageData(0, 0, 1, 1)`; `dom_svg` steps through unthrottled Chromium `requestAnimationFrame` paint/composite cycles.
 - **Steel-Manned ThorVG:** Uses `@thorvg/webcanvas@1.1.4` with hardware WebGL2 (`renderer: 'gl'`), verified 33% faster than `@lottiefiles/dotlottie-web@0.83.2` WebGL2 on the same `.lottie` payload.
-- **Visual Parity Gate:** Non-blank verification and binary foreground mask IoU at frames `0`, `150`, and `299` — all contenders pass cleanly at **min IoU ≥ 0.9953** (`thorvg_webgl2`: `0.9953`, `lottie_web_canvas`: `0.9978`, `dom_svg`: `0.9980`).
+- **Visual Parity Gate:** Non-blank verification and binary foreground mask IoU at frames `0`, `150`, and `299` — all contenders pass at **min IoU ≥ 0.9829** across 5 runs (`geo_wasm_webgl2`: `0.9859`, `thorvg_webgl2`: `0.9829`, `lottie_web_canvas`: `0.9850`, `dom_svg`: `0.9858`).
 
-### Results (`browser_webgl2_v1/browser_results_v1.csv`)
+### Results (`browser_webgl2_v1/browser_results_v1.csv`, medians of 5 runs)
 
-| engine | raw_asset_bytes | gzip_asset_bytes | runtime_wasm_bytes | cold_load_ms | mean_ms_frame | p50_ms_frame | p99_ms_frame | p999_ms_frame | max_ms_frame | sustained_fps | js_heap_mb | peak_rss_mb | parity_iou_min |
+| engine | trials | raw_asset_bytes | gzip_asset_bytes | runtime_wasm_bytes | cold_load_ms | mean_ms_frame | p50_ms_frame | p99_ms_frame | sustained_fps | wasm_mem_mb | js_heap_mb | peak_rss_mb | parity_iou_min |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| **geo_wasm_webgl2** | **148835** | **143643** | **4915** | **39.035** | **0.268** | **0.200** | **1.831** | **2.490** | **2.690** | **3738.1** | **3.312** | **184.293** | **1.0000** |
-| thorvg_webgl2 | 452931 | 453089 | 903904 | 528.735 | 28.359 | 28.103 | 32.812 | 33.575 | 33.650 | 35.3 | 49.127 | 239.414 | 0.9953 |
-| lottie_web_canvas | 5470880 | 452602 | 0 | 734.120 | 169.586 | 168.357 | 194.320 | 200.266 | 200.270 | 5.9 | 186.952 | 638.926 | 0.9978 |
-| dom_svg | 1296080 | 296120 | 0 | 77.895 | 46.962 | 45.885 | 77.596 | 90.457 | 94.630 | 21.3 | 1.502 | 289.355 | 0.9980 |
+| **geo_wasm_webgl2** | **5** | **148835** | **143643** | **4915** | **38.405** | **0.256** | **0.175** | **1.622** | **3899.6** | **1.875** | **3.312** | **181.695** | **0.9859** |
+| thorvg_webgl2 | 5 | 452931 | 453089 | 903904 | 504.075 | 28.970 | 28.568 | 34.981 | 34.5 | 35.062 | 49.145 | 237.785 | 0.9829 |
+| lottie_web_canvas | 5 | 5470880 | 452602 | 0 | 739.870 | 166.223 | 165.558 | 186.517 | 6.0 | 0.000 | 191.009 | 640.430 | 0.9850 |
+| dom_svg | 5 | 1296080 | 296120 | 0 | 72.780 | 43.421 | 41.975 | 74.867 | 23.0 | 0.000 | 1.879 | 301.840 | 0.9858 |
 
-**Key Browser Multiples (`geo_wasm_webgl2` vs. baselines):**
-- **vs. `thorvg_webgl2` (ThorVG v1.1.4 WebGL2):** **105.8x faster** mean frame (**140.5x** P50, **13.5x** P99.9), **13.5x faster** cold load, **3.04x smaller** raw wire asset (`3.15x` gzip vs. `.lottie`), **183.9x smaller** WASM runtime (`4.8 KiB` zero-import vs. `882.7 KiB`), **18.7x less** WASM linear memory (`1.88 MiB` static vs. `35.06 MiB`), **14.8x lower** JS heap, **1.30x lower** renderer Peak RSS.
-- **vs. `dom_svg`:** **175.2x faster** mean frame (**229.4x** P50, **36.3x** P99.9), **2.00x faster** cold load, **8.71x smaller** raw asset (`2.06x` gzip), **1.57x lower** renderer Peak RSS.
-- **vs. `lottie_web_canvas`:** **632.8x faster** mean frame (**841.8x** P50, **80.4x** P99.9), **18.8x faster** cold load, **36.8x smaller** raw asset (`3.15x` gzip), **56.5x lower** JS heap, **3.47x lower** renderer Peak RSS.
+**Key Browser Multiples (`geo_wasm_webgl2` vs. baselines, from the medians above):**
+- **vs. `thorvg_webgl2` (ThorVG v1.1.4 WebGL2):** **113.2x faster** mean frame (**163.2x** P50, **21.6x** P99), **13.1x faster** cold load, **3.04x smaller** raw wire asset (`3.15x` gzip vs. `.lottie`), **183.9x smaller** WASM runtime (`4.8 KiB` zero-import vs. `882.7 KiB`), **18.7x less** WASM linear memory, **14.8x lower** JS heap, **1.31x lower** renderer Peak RSS.
+- **vs. `dom_svg`:** **169.6x faster** mean frame (**239.9x** P50, **46.2x** P99), **1.90x faster** cold load, **8.71x smaller** raw asset (`2.06x` gzip), **1.66x lower** renderer Peak RSS.
+- **vs. `lottie_web_canvas`:** **649.3x faster** mean frame (**946.0x** P50, **115.0x** P99), **19.3x faster** cold load, **36.8x smaller** raw asset (`3.15x` gzip), **57.7x lower** JS heap, **3.52x lower** renderer Peak RSS.
 
 ![Visual Parity Proof](docs/parity_strip_v1.png)
 
@@ -63,7 +64,7 @@ Reproducible native Rust and browser WebGL2 head-to-head benchmarks for [geo-run
 
 ## Scope, Trade-Offs & Known Limitations
 
-- **Analytic/convex primitive scope vs. general-purpose vector engines:** `geo_wasm_webgl2` achieves `0.268 ms/frame` with a `4.8 KiB` zero-import WASM binary by rendering rectangles, circles, and convex 4-point closed paths via a single instanced analytic-SDF WebGL2 pass — bypassing per-frame CPU path tessellation. ThorVG v1.1 (`904 KiB` WASM) is a full-featured vector engine supporting arbitrary cubic Bézier paths, concave contours, gradients, clipping masks, blend modes, and Lottie expressions; supporting arbitrary cubic curves in `.geo` would require Loop-Blinn or GPU path/tessellation pipelines.
+- **Analytic/convex primitive scope vs. general-purpose vector engines:** `geo_wasm_webgl2` achieves `0.256 ms/frame` (5-run median) with a `4.8 KiB` zero-import WASM binary by rendering rectangles, circles, and convex 4-point closed paths via a single instanced analytic-SDF WebGL2 pass — bypassing per-frame CPU path tessellation. ThorVG v1.1 (`904 KiB` WASM) is a full-featured vector engine supporting arbitrary cubic Bézier paths, concave contours, gradients, clipping masks, blend modes, and Lottie expressions; supporting arbitrary cubic curves in `.geo` would require Loop-Blinn or GPU path/tessellation pipelines.
 - **Bounded integer/Morton space vs. general spatial indexes:** `geo_native_v2` exploits a bounded `4096 × 4096` 12-bit integer coordinate domain with pre-reserved flat arenas and 4-bit occupancy masks. General continuous floating-point R*-trees (`rstar`), persistent transactional SQL spatial databases (`rusqlite`), and unbounded uniform spatial hash grids serve broader coordinate domains, arbitrary bounding boxes, and ad-hoc query types that this bounded fixed-arena layout does not target.
 - **Observed tail-latency anomalies (reported unedited):**
   - **Native `geo_native_v2` single-step max spike (`302.5 µs` vs. `14.0 µs` P50):** Caused by a Windows Core-0 OS timer-interrupt preemption on 1 step (`step 672`; only 3 of 1,000 steps exceeded `50 µs`).
