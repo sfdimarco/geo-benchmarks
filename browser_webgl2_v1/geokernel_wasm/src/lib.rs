@@ -1,8 +1,9 @@
-#![no_std]
+#![cfg_attr(not(test), no_std)]
 #![allow(static_mut_refs)]
 
 use core::panic::PanicInfo;
 
+#[cfg(not(test))]
 #[panic_handler]
 fn panic(_info: &PanicInfo) -> ! {
     core::arch::wasm32::unreachable()
@@ -178,11 +179,13 @@ pub extern "C" fn geo_load(len: u32) -> u32 {
         if prim_count == 0 || prim_count > MAX_PRIMS {
             return 0;
         }
-        let mask_bytes = (mask_nodes + 1) / 2;
-        let mut pos = 24 + mask_bytes;
-        if pos > total_len {
+        // usize is 32-bit on wasm32: `mask_nodes + 1` would wrap to 0 for
+        // u32::MAX, so round up without the add and compare without it too
+        let mask_bytes = mask_nodes / 2 + (mask_nodes & 1);
+        if mask_bytes > total_len - 24 {
             return 0;
         }
+        let mut pos = 24 + mask_bytes;
 
         // Decode initial 4-bit mask pyramid (DFS order).
         for m in QUAD_MASKS.iter_mut() {
@@ -259,6 +262,12 @@ pub extern "C" fn geo_load(len: u32) -> u32 {
 
             let _init_bucket = buf[pos + 28];
             pos += 29;
+
+            // the kind's geometry tail must also lie inside the input
+            let geom_len = match k { 0 => 4, 1 => 2, _ => 16 };
+            if pos + geom_len > total_len {
+                return 0;
+            }
 
             if k == 0 {
                 let hw = (read_u16(buf, pos) as f32) * INV16;
@@ -400,5 +409,40 @@ pub extern "C" fn geo_eval_frame(frame: f32) -> u32 {
         }
 
         visible as u32
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// One kind-2 (polygon) primitive whose 16-byte geometry tail is missing.
+    fn truncated_poly() -> [u8; 24 + 29] {
+        let mut b = [0u8; 24 + 29];
+        b[0..4].copy_from_slice(b"GEO2");
+        b[4..6].copy_from_slice(&1u16.to_le_bytes());
+        b[16..20].copy_from_slice(&1u32.to_le_bytes()); // prim_count
+        b[24] = 2;                                      // kind = polygon
+        b
+    }
+
+    fn load(bytes: &[u8]) -> std::thread::Result<u32> {
+        unsafe { INPUT_BUF[..bytes.len()].copy_from_slice(bytes) };
+        let n = bytes.len() as u32;
+        std::panic::catch_unwind(move || geo_load(n))
+    }
+
+    #[test]
+    fn a_primitive_whose_geometry_runs_past_the_input_is_refused() {
+        let b = truncated_poly();
+        assert!(matches!(load(&b), Ok(0)), "must return 0, not trap");
+    }
+
+    #[test]
+    fn a_huge_mask_node_count_is_refused() {
+        let mut b = [0u8; 24 + 29 + 16];
+        b[..53].copy_from_slice(&truncated_poly());
+        b[20..24].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(matches!(load(&b), Ok(0)));
     }
 }

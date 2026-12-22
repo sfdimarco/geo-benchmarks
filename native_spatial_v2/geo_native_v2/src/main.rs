@@ -327,14 +327,19 @@ impl GeoQuadtreeArenaV2 {
         let mut stack = [(0usize, 0usize, 0u32, 0u32, 0u8); 16];
         let mut sp = 0usize;
 
-        let read_nibble = |idx: &mut usize| -> u8 {
+        // Every read below is checked: a malformed file is an Err, never a panic.
+        let read_nibble = |idx: &mut usize| -> Result<u8, String> {
+            if *idx >= mask_nodes {
+                return Err("geo mask stream ended early".into());
+            }
             let b = raw[mask_offset + (*idx >> 1)];
             let v = if (*idx & 1) == 0 { b & 0x0F } else { b >> 4 };
             *idx += 1;
-            v
+            Ok(v)
         };
+        let mut seen = vec![0u64; N_ENTITIES / 64];
 
-        let root_mask = read_nibble(&mut nib_idx);
+        let root_mask = read_nibble(&mut nib_idx)?;
         stack[sp] = (0, 0, 0, 0, root_mask);
         sp += 1;
 
@@ -358,7 +363,12 @@ impl GeoQuadtreeArenaV2 {
                 let mut cnt = 0usize;
                 let mut shift = 0u32;
                 loop {
-                    let byte = raw[payload_pos];
+                    if shift > 28 {
+                        return Err("geo leaf count varint too long".into());
+                    }
+                    let byte = *raw
+                        .get(payload_pos)
+                        .ok_or_else(|| "geo payload truncated".to_string())?;
                     payload_pos += 1;
                     cnt |= ((byte & 0x7F) as usize) << shift;
                     if (byte & 0x80) == 0 {
@@ -370,17 +380,25 @@ impl GeoQuadtreeArenaV2 {
                 let base_y = cy << geo_tile_shift;
                 let arena_leaf = child_code >> shift_to_arena_leaf;
 
+                if cnt > N_ENTITIES - loaded || raw.len() - payload_pos < cnt * 3 {
+                    return Err("geo leaf count exceeds the payload".into());
+                }
                 for _ in 0..cnt {
                     let eid = u16::from_le_bytes([raw[payload_pos], raw[payload_pos + 1]]);
                     let local_xy = raw[payload_pos + 2] as u32;
                     payload_pos += 3;
+                    let (w, bit) = ((eid as usize) >> 6, 1u64 << (eid & 63));
+                    if seen[w] & bit != 0 {
+                        return Err(format!("geo entity id {eid} appears twice"));
+                    }
+                    seen[w] |= bit;
                     let x = base_x | (local_xy & 0x0F);
                     let y = base_y | (local_xy >> 4);
                     arena.insert_into_leaf(arena_leaf, eid, x, y);
                     loaded += 1;
                 }
             } else {
-                let child_mask = read_nibble(&mut nib_idx);
+                let child_mask = read_nibble(&mut nib_idx)?;
                 stack[sp] = (next_depth, child_code, cx, cy, child_mask);
                 sp += 1;
             }
@@ -945,4 +963,49 @@ fn main() {
     }
     out.push_str("]}");
     println!("{out}");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn load_bytes(b: &[u8], tag: &str) -> Result<(), String> {
+        let p = env::temp_dir().join(format!("geo_native_v2_test_{tag}_{}.geo", std::process::id()));
+        fs::write(&p, b).unwrap();
+        let r = GeoQuadtreeArenaV2::load_geo_file(&p).map(|_| ());
+        let _ = fs::remove_file(&p);
+        r
+    }
+
+    fn header(mask_nodes: u32) -> Vec<u8> {
+        let mut b = Vec::new();
+        b.extend_from_slice(b"GEO1");
+        b.extend_from_slice(&1u16.to_le_bytes());
+        b.push(12);
+        b.push(LEAF_DEPTH as u8);
+        b.extend_from_slice(&(N_ENTITIES as u32).to_le_bytes());
+        b.extend_from_slice(&0u32.to_le_bytes());
+        b.extend_from_slice(&mask_nodes.to_le_bytes());
+        b
+    }
+
+    #[test]
+    fn malformed_streams_are_errors_not_panics() {
+        // mask stream shorter than the tree it describes
+        let mut b = header(1);
+        b.push(0x0F);
+        assert!(load_bytes(&b, "mask").is_err());
+        // a leaf count whose payload is missing, and a runaway varint
+        let mut b = header(2 * LEAF_DEPTH as u32);
+        b.extend(std::iter::repeat(0x11).take(LEAF_DEPTH));
+        let mut t = b.clone();
+        t.push(0x05);
+        assert!(load_bytes(&t, "count").is_err());
+        let mut v = b.clone();
+        v.extend(std::iter::repeat(0xFF).take(12));
+        assert!(load_bytes(&v, "varint").is_err());
+        let mut e = b;
+        e.extend_from_slice(&[0x02, 7, 0, 0, 7, 0, 0]);
+        assert!(load_bytes(&e, "dup").is_err());
+    }
 }
