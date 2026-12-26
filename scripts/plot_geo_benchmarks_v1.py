@@ -26,7 +26,6 @@ GRID = "#262C36"
 TEXT_PRI = "#E6EDF3"
 TEXT_MUT = "#8B949E"
 GEO_GREEN = "#2EE59D"
-GEO_GREEN_DIM = "#22A675"
 BASELINE_BAR = "#4C6A92"
 AMBER = "#F59E0B"
 CYAN_240 = "#38BDF8"
@@ -56,7 +55,7 @@ def main() -> None:
     fig.patch.set_facecolor(BG_FIG)
 
     fig.suptitle(
-        "geo-runtime (.geo) Head-to-Head Benchmarks — Exact Bit-for-Bit & Visual Parity",
+        "geo-runtime (.geo) Head-to-Head Benchmarks — medians of 5 runs",
         color=TEXT_PRI,
         fontsize=15.5,
         fontweight="bold",
@@ -65,7 +64,7 @@ def main() -> None:
     fig.text(
         0.5,
         0.905,
-        "Lower is better (log10 scale)  •  Solid bars = Mean latency  •  Amber diamonds = Tail latency (P99 native / P99.9 browser)",
+        "Lower is better (log10 scale)  •  Solid bars = Mean latency  •  Amber diamonds = Tail latency (P99)",
         ha="center",
         color=TEXT_MUT,
         fontsize=10.0,
@@ -74,16 +73,16 @@ def main() -> None:
     # ------------------------------------------------------------------
     # Panel 1: Native Spatial Index (us/step)
     # ------------------------------------------------------------------
-    n_order = ["geo_native_v2", "geo_native_v1", "rstar_native_v2", "rusqlite_native_v2"]
+    n_order = ["geo_native_v2", "grid_native_v2", "rstar_native_v2", "rusqlite_native_v2"]
     n_labels = [
         "geo_native_v2\n(u16 L2 arena)",
-        "geo_native_v1\n(u64 arena)",
+        "grid_native_v2\n(uniform hash grid)",
         "rstar_native_v2\n(rstar 0.14.0)",
         "rusqlite_native_v2\n(SQLite 3.55 rtree)",
     ]
-    n_means = np.array([float(native[e]["mean_ns_step"]) / 1000.0 for e in n_order])
-    n_p99s = np.array([float(native[e]["p99_ns_step"]) / 1000.0 for e in n_order])
-    n_colors = [GEO_GREEN, GEO_GREEN_DIM, BASELINE_BAR, BASELINE_BAR]
+    n_means = np.array([float(native[e]["mean_ns_median"]) / 1000.0 for e in n_order])
+    n_p99s = np.array([float(native[e]["p99_ns_median"]) / 1000.0 for e in n_order])
+    n_colors = [GEO_GREEN, BASELINE_BAR, BASELINE_BAR, BASELINE_BAR]
     n_y = np.arange(len(n_order))
 
     ax1.set_facecolor(BG_AX)
@@ -98,7 +97,7 @@ def main() -> None:
         edgecolors="#111827",
         linewidths=0.9,
         zorder=5,
-        label="Tail latency (P99 native / P99.9 browser)",
+        label="Tail latency (P99)",
     )
 
     ax1.set_yticks(n_y)
@@ -159,9 +158,9 @@ def main() -> None:
         "dom_svg\n(Chromium DOM SVG)",
         "lottie_web_canvas\n(lottie-web Canvas2D)",
     ]
-    b_means = np.array([float(browser[e]["mean_ms_frame"]) for e in b_order])
-    b_p999s = np.array([float(browser[e]["p999_ms_frame"]) for e in b_order])
-    b_fps = np.array([float(browser[e]["sustained_fps"]) for e in b_order])
+    b_means = np.array([float(browser[e]["mean_ms_median"]) for e in b_order])
+    b_p99s = np.array([float(browser[e]["p99_ms_median"]) for e in b_order])
+    b_fps = np.array([float(browser[e]["sustained_fps_median"]) for e in b_order])
     b_colors = [GEO_GREEN, BASELINE_BAR, BASELINE_BAR, BASELINE_BAR]
     b_y = np.arange(len(b_order))
 
@@ -169,7 +168,7 @@ def main() -> None:
     ax2.set_xscale("log")
     ax2.barh(b_y, b_means, height=0.50, color=b_colors, edgecolor="none", zorder=3)
     ax2.scatter(
-        b_p999s,
+        b_p99s,
         b_y,
         marker="D",
         s=58,
@@ -198,7 +197,7 @@ def main() -> None:
     ax2.spines["right"].set_visible(False)
     ax2.set_xlabel("Milliseconds per frame (ms) — log scale", color=TEXT_MUT, fontsize=9.8, labelpad=8)
     ax2.set_title(
-        "Suite 2: Browser 1080p Vector Rendering\n4,096 animated primitives • GTX 1660 Ti • Chromium gl.finish() • IoU ≥ 0.9953",
+        "Suite 2: Browser 1080p Vector Rendering\n4,096 animated primitives • GTX 1660 Ti • Chromium gl.finish() • IoU ≥ 0.98",
         color=TEXT_PRI,
         fontsize=10.0,
         fontweight="bold",
@@ -207,11 +206,11 @@ def main() -> None:
     )
 
     base_b = b_means[0]
-    for i, (m, p999, fps) in enumerate(zip(b_means, b_p999s, b_fps)):
-        anchor = max(m, p999) * 1.32
+    for i, (m, p99, fps) in enumerate(zip(b_means, b_p99s, b_fps)):
+        anchor = max(m, p99) * 1.32
         if i == 0:
-            # Place geo label cleanly to the right of the 60Hz budget line? No, anchor at p99.9*1.32 with opaque bbox!
-            txt = f"{m:.3f} ms ({fps:,.0f} FPS) • P99.9 {p999:.2f} ms"
+            # Place geo label cleanly to the right of the 60Hz budget line? No, anchor at p99*1.32 with opaque bbox!
+            txt = f"{m:.3f} ms ({fps:,.0f} FPS) • P99 {p99:.2f} ms"
             col = GEO_GREEN
         else:
             mult = m / base_b
